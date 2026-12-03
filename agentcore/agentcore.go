@@ -248,6 +248,12 @@ type Options struct {
 	// those keys. Name one here to take it back.
 	BashEnv []string
 
+	// ChildCredential, when set, runs every process this session's tools
+	// start (Bash, background tasks, shell sessions, ripgrep) as this
+	// identity instead of the process-wide tool.ChildProcess.Credential. A host
+	// running several sessions at once gives each its own uid with it.
+	ChildCredential *tool.Credential
+
 	// Transcript, when non-nil, persists the conversation to an append-only
 	// JSONL log so the session can be resumed (see Session.Resume). Subagents
 	// write their own sidechain files under the same store.
@@ -760,6 +766,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		TaskOutputTailOnly: s.opts.TaskOutputTailOnly,
 		Tasks:              s.tasks,
 		BashEnv:            s.opts.BashEnv,
+		ChildCredential:    s.opts.ChildCredential,
 		PermissionMode:     s.opts.PermissionMode,
 		Policy:             s.opts.Policy,
 		Allowed:            s.opts.AllowedTools,

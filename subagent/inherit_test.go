@@ -167,3 +167,36 @@ func TestSubagentUsageRollsUp(t *testing.T) {
 		t.Fatalf("parent's own usage must not include the child's: %+v", term.Usage)
 	}
 }
+
+// The child's tool calls carry the parent's ChildCredential, so what they
+// start runs as the parent's identity.
+func TestSubagentInheritsChildCredential(t *testing.T) {
+	var got *tool.Credential
+	probe := tool.Build(tool.Spec{
+		Name: "Probe", Description: "probe", Schema: map[string]any{"type": "object"},
+		Run: func(_ context.Context, _ json.RawMessage, tc *tool.ToolContext) (tool.Result, error) {
+			got = tc.ChildCredential
+			return tool.Text("ok"), nil
+		},
+	})
+	cred := &tool.Credential{UID: 4711, GID: 4712, Groups: []uint32{4713}}
+	child := &scripted{turns: [][]llm.StreamEvent{toolTurn("c1", "Probe", `{}`), textTurn("child done")}}
+	agentTool := NewTool(Config{Provider: child, ParentTools: tool.NewRegistry(probe),
+		Agents: map[string]Definition{"w": {Prompt: []string{"child"}}}})
+	parent := harness.QueryInput{
+		PermissionMode:  permission.ModeBypass,
+		ChildCredential: cred,
+		Provider:        &scripted{turns: [][]llm.StreamEvent{toolTurn("p1", "Agent", `{"agent_type":"w","prompt":"go"}`), textTurn("parent done")}},
+		Messages:        []llm.Message{llm.UserText("start")},
+		Tools:           tool.NewRegistry(agentTool),
+		WorkingDir:      t.TempDir(),
+	}
+	for _, err := range harness.Query(context.Background(), parent, harness.QueryDeps{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got != cred {
+		t.Fatalf("child ToolContext.ChildCredential = %+v, want the parent's %+v", got, cred)
+	}
+}

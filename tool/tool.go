@@ -68,6 +68,12 @@ type ToolContext struct {
 	// allowlist whatever the installed ChildProcess settings. The loop sets
 	// it from permission.Policy.ChildEnv.
 	ChildEnvAllowlist bool
+	// ChildCredential, when set, is the identity the processes this call
+	// starts (Bash, background tasks, Monitor, shell sessions, ripgrep) run
+	// as, in place of the installed ChildProcess.Credential. The installed
+	// Deny and environment rules still apply. The loop sets it from
+	// QueryInput.ChildCredential.
+	ChildCredential *Credential
 }
 
 func (tc *ToolContext) progress(msg string) {

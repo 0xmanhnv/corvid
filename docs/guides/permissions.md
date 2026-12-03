@@ -148,4 +148,19 @@ only when the host names it there or in `KeepEnv`.
 `permission.Policy.ChildEnv` is per session; it covers the processes the session's
 tools start. MCP servers are started by the host before any session, so they follow
 the process-wide settings only. `ChildProcess.Deny` refuses every spawn, and
-`ChildProcess.Credential` runs children as another uid/gid.
+`ChildProcess.Credential` runs children as another uid/gid, with the supplementary
+groups in `Credential.Groups` (none when empty, never the host's own).
+
+### One identity per session
+
+A host that runs several sessions at once can give each one its own uid, so the
+processes of one session cannot signal, trace, or read the environment, working
+directory or private files of another's. Set `agentcore.Options.ChildCredential`
+(`harness.QueryInput.ChildCredential` at the loop level): every process the
+session's tools start (Bash in the foreground and background, Monitor, shell
+sessions, ripgrep) then runs as that credential instead of
+`ChildProcess.Credential`. Subagents inherit it. The installed `Deny` and
+environment rules still apply. A tool receives it as `ToolContext.ChildCredential`;
+a host starting its own programs for a session uses `tool.PrepareChildAs` with the
+same credential. Switching users needs `CAP_SETUID` and `CAP_SETGID` (or root), and
+is Unix only.

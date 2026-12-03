@@ -123,6 +123,10 @@ type QueryInput struct {
 	// non-interactive defaults (PAGER/GIT_PAGER/SYSTEMD_PAGER/DEBIAN_FRONTEND);
 	// see tool.ToolContext.Env.
 	BashEnv []string
+	// ChildCredential, when set, is the identity every process this run's
+	// tools start runs as (tool.ToolContext.ChildCredential), instead of the
+	// process-wide tool.ChildProcess.Credential. Subagents inherit it.
+	ChildCredential *tool.Credential
 
 	// Permission policy.
 	PermissionMode     permission.Mode

@@ -19,6 +19,17 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Added
 
+- **One child identity per session.** `agentcore.Options.ChildCredential`
+  (`harness.QueryInput.ChildCredential`) runs every process a session's tools start
+  (Bash, background tasks, Monitor, shell sessions, ripgrep) as its own uid/gid instead
+  of the process-wide `tool.ChildProcess.Credential`; subagents inherit it. A host
+  running several sessions at once can give each its own uid, so one session's
+  processes cannot signal another's or read its `/proc/<pid>/environ`, working
+  directory or files. `tool.Credential.Groups` sets the child's supplementary groups
+  (none by default, as before), `ToolContext.ChildCredential` carries the identity to
+  tools, and `tool.PrepareChildAs` applies it to processes a host starts itself. `Deny`
+  and the environment rules apply unchanged. See the
+  [permissions guide](docs/guides/permissions.md#one-identity-per-session).
 - **A schema-checked final answer.** `agentcore.Options.FinalOutput` (`Schema`, a JSON
   Schema, and `MaxRepairs`) makes the final answer of every `Prompt` a JSON document
   checked against the schema, with the keywords tool inputs use (`type`, `required`,

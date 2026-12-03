@@ -138,6 +138,7 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 		Env:            l.in.BashEnv,
 
 		ChildEnvAllowlist: pol.ChildEnv == permission.ChildEnvAllowlist,
+		ChildCredential:   l.in.ChildCredential,
 	}
 	tc.RunDeferred = func(ctx context.Context, inner tool.CoreTool, innerInput json.RawMessage) (tool.Result, error) {
 		return l.runDeferred(ctx, pc, inner, innerInput, tc)
