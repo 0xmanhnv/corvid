@@ -155,6 +155,9 @@ type SpawnSpec struct {
 	// EnvAllowlist starts the command from the environment allowlist whatever
 	// the installed ChildProcess settings (ToolContext.ChildEnvAllowlist).
 	EnvAllowlist bool
+	// Credential, when set, runs the command as it instead of the installed
+	// ChildProcess.Credential (ToolContext.ChildCredential).
+	Credential *Credential
 }
 
 // nonInteractiveEnv are defaults every spawned shell gets, whether or not the
@@ -380,7 +383,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd.Stderr = f
 	setDetached(cmd)
 
-	err = applyChild(cmd)
+	err = applyChild(cmd, spec.Credential)
 	if err == nil {
 		err = cmd.Start()
 	}

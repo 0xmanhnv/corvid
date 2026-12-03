@@ -157,7 +157,11 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 
 	cmd := exec.Command(rg, args...)
 	cmd.Dir = dir
-	if prepareChild(cmd, nil, true, tc != nil && tc.ChildEnvAllowlist) != nil {
+	var cred *Credential
+	if tc != nil {
+		cred = tc.ChildCredential
+	}
+	if prepareChild(cmd, nil, true, tc != nil && tc.ChildEnvAllowlist, cred) != nil {
 		return Result{}, false // refused → Go fallback (in-process, no child)
 	}
 	out, err := cmd.Output()

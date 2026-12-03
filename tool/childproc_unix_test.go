@@ -17,7 +17,7 @@ func TestChildProcessCredentialSet(t *testing.T) {
 	withChild(t, &ChildProcess{Credential: &Credential{UID: 4242, GID: 4343}})
 	cmd := exec.Command("true")
 	setDetached(cmd)
-	if err := applyChild(cmd); err != nil {
+	if err := applyChild(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	c := cmd.SysProcAttr.Credential

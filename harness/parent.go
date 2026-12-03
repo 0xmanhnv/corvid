@@ -19,6 +19,7 @@ type ParentRun struct {
 	Allowed            []string
 	Disallowed         []string
 	BashEnv            []string
+	ChildCredential    *tool.Credential
 	ToolOutputDir      string
 	MaxToolOutputChars int
 	TaskOutputTailOnly bool
@@ -70,6 +71,7 @@ func (l *loop) parentRun(mode permission.Mode) ParentRun {
 		Allowed:            l.in.Allowed,
 		Disallowed:         l.in.Disallowed,
 		BashEnv:            l.in.BashEnv,
+		ChildCredential:    l.in.ChildCredential,
 		ToolOutputDir:      l.in.ToolOutputDir,
 		MaxToolOutputChars: l.in.MaxToolOutputChars,
 		TaskOutputTailOnly: l.in.TaskOutputTailOnly,
