@@ -60,10 +60,10 @@ flowchart LR
 ## Install
 
 ```bash
-go get github.com/0xmanhnv/corvid@v0.4.4-p.6
+go get github.com/0xmanhnv/corvid@latest
 ```
 
-Name the version. `@latest` does not work yet: Go picks the highest release tag for it, `v0.4.4`, and that tag's `go.mod` still declares the module path the project had before it was renamed, so the command fails with a module path mismatch. `v0.4.4-p.5` and later declare `github.com/0xmanhnv/corvid`; they are pre-release versions, which `@latest` skips while a release tag exists. The fork's own version line starts at `v0.5.0`: once that tag exists, `@latest` resolves to it, and the inherited tags whose `go.mod` declares an earlier path are retracted in [`go.mod`](go.mod), so `go list -m -versions` hides them. This note then goes away.
+`@latest` resolves to the newest release, `v0.5.0` — the first tag of the fork's own version line, the point from which the module path is `github.com/0xmanhnv/corvid`. The inherited `v0.4.4*` tags, whose `go.mod` still declares the pre-rename path, are retracted in [`go.mod`](go.mod), so `@latest` skips them and `go list -m -versions` hides them. Pin an exact release with `@v0.5.0` if you prefer.
 
 ## Quick start
 
@@ -123,7 +123,7 @@ Mutating tools (Write/Edit/Bash) prompt for approval unless `-yes` is set. Suppl
 go test ./...
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, `go build`, `go vet` and `go test ./...` on every pull request and on pushes to `dev` and `main`. A second job runs `go test -race ./...` and does not block a merge yet: the workflow file names the two tests that are unreliable under the race detector.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt, `go build`, `go vet` and `go test ./...` on every pull request and on pushes to `dev` and `main`. A second job runs `go test -race ./...` (with a longer timeout, since `foldadapter`'s long-session tests are slow under the race detector) and blocks a merge like any other check.
 
 The suite runs offline. It covers the provider adapters over `httptest` SSE; the loop end-to-end with a scripted provider (tool execution, message threading, permission denial, max-turns, parallel reads); real tool execution in a temp dir; the permission pipeline matrix; compaction (auto-summary, circuit breaker, micro-compact); hooks (block/rewrite/Stop-gating); subagent dispatch + depth guard; the MCP client over in-memory pipes; and the docs themselves (`docs_test.go`: relative links and anchors, cited repository paths, Mermaid ids and labels).
 
