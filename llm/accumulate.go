@@ -16,12 +16,16 @@ type Accumulator struct {
 	// toolPos maps a provider-assigned StreamEvent.ToolIndex to its position in
 	// toolSigs, so a signature frame naming index 0 lands on call 0 even after
 	// call 1 has started.
-	toolPos    map[int]int
-	textBuf    *strings.Builder
-	thinkBuf   *strings.Builder
-	thinkSig   string // signature for the current thinking block
-	StopReason string
-	Usage      Usage
+	toolPos  map[int]int
+	textBuf  *strings.Builder
+	thinkBuf *strings.Builder
+	thinkSig string // signature for the current thinking block
+	// reasoningID / reasoningEnc carry a Responses reasoning item's opaque state
+	// for the current thinking block (SEReasoning), kept on it for replay.
+	reasoningID  string
+	reasoningEnc string
+	StopReason   string
+	Usage        Usage
 }
 
 // NewAccumulator returns an empty Accumulator.
@@ -53,6 +57,18 @@ func (a *Accumulator) Add(ev StreamEvent) {
 			a.thinkBuf = &strings.Builder{}
 		}
 		a.thinkSig = ev.Text
+	case SEReasoning:
+		// A Responses reasoning item finished. Attach its opaque payload to the
+		// thinking block in flight — opening one if the stream carried no summary
+		// deltas, so an encrypted-only item is still kept — then close it, so each
+		// reasoning item becomes its own block in arrival order.
+		if a.thinkBuf == nil {
+			a.flushText()
+			a.thinkBuf = &strings.Builder{}
+		}
+		a.reasoningID = ev.ReasoningID
+		a.reasoningEnc = ev.ReasoningEncrypted
+		a.flushThinking()
 	case SERedactedThinking:
 		a.flushText()
 		a.flushThinking()
@@ -102,17 +118,22 @@ func (a *Accumulator) flushText() {
 
 func (a *Accumulator) flushThinking() {
 	if a.thinkBuf != nil {
-		// Kept when it has text or a signature: a signed block with empty text
-		// must be replayed as it came.
-		if s := a.thinkBuf.String(); s != "" || a.thinkSig != "" {
+		// Kept when it has text, a signature, or a Responses reasoning payload: a
+		// signed or encrypted-reasoning block with empty text must be replayed as
+		// it came.
+		if s := a.thinkBuf.String(); s != "" || a.thinkSig != "" || a.reasoningEnc != "" || a.reasoningID != "" {
 			a.blocks = append(a.blocks, ContentBlock{
-				Type:      BlockThinking,
-				Thinking:  s,
-				Signature: a.thinkSig,
+				Type:               BlockThinking,
+				Thinking:           s,
+				Signature:          a.thinkSig,
+				ReasoningID:        a.reasoningID,
+				ReasoningEncrypted: a.reasoningEnc,
 			})
 		}
 		a.thinkBuf = nil
 		a.thinkSig = ""
+		a.reasoningID = ""
+		a.reasoningEnc = ""
 	}
 }
 

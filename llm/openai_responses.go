@@ -2,6 +2,8 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -32,18 +34,29 @@ type orReq struct {
 	Tools           []orTool      `json:"tools,omitempty"`
 	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
 	Reasoning       *orReasoning  `json:"reasoning,omitempty"`
-	Temperature     *float64      `json:"temperature,omitempty"`
-	Stream          bool          `json:"stream"`
-	Store           bool          `json:"store"`
+	// Include asks the API to return extra fields on the response. With
+	// store:false, "reasoning.encrypted_content" makes it emit the opaque
+	// reasoning payload on each reasoning item, which is what lets the chain of
+	// thought be replayed on the next turn (see buildBody / toResponsesInput).
+	Include []string `json:"include,omitempty"`
+	// PromptCacheKey is a stable per-session routing hint. OpenAI uses it to keep
+	// the turns of one conversation on the same cache node so the shared prefix
+	// is read from cache instead of re-billed (see Config.promptCacheKey).
+	PromptCacheKey string   `json:"prompt_cache_key,omitempty"`
+	Temperature    *float64 `json:"temperature,omitempty"`
+	Stream         bool     `json:"stream"`
+	Store          bool     `json:"store"`
 }
 
 type orReasoning struct {
 	Effort string `json:"effort"`
 }
 
-// orInputItem is a union: a message (Role+Content string, no Type) or a typed
-// function_call / function_call_output item. omitempty keeps each shape minimal
-// so the API sees exactly one well-formed variant per item.
+// orInputItem is a union: a message (Role+Content string, no Type), a typed
+// function_call / function_call_output item, or a reasoning item replayed for
+// cross-turn continuity. omitempty keeps each shape minimal so the API sees
+// exactly one well-formed variant per item; the reasoning variant has its own
+// shape (summary parts) and is emitted by MarshalJSON.
 type orInputItem struct {
 	Type      string `json:"type,omitempty"`
 	Role      string `json:"role,omitempty"`
@@ -52,6 +65,43 @@ type orInputItem struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Output    string `json:"output,omitempty"`
+
+	// Reasoning-item fields (Type == "reasoning"), replayed so a reasoning model
+	// keeps its chain of thought across turns. ID is the item id; Encrypted is
+	// the opaque reasoning the API returned under
+	// include=reasoning.encrypted_content; Summary is its human-readable summary.
+	// They are "-" so the plain (message / function_call) encoding is byte-for-
+	// byte unchanged; MarshalJSON emits them only for the reasoning variant.
+	ID        string `json:"-"`
+	Encrypted string `json:"-"`
+	Summary   string `json:"-"`
+}
+
+// MarshalJSON emits a reasoning item in the API's own shape
+// ({type,id,encrypted_content,summary:[{type:"summary_text",text}]}); every
+// other variant marshals exactly as the struct tags describe, so the
+// message/function_call/function_call_output bytes are unchanged.
+func (it orInputItem) MarshalJSON() ([]byte, error) {
+	if it.Type != "reasoning" {
+		type plain orInputItem
+		return json.Marshal(plain(it))
+	}
+	type summaryPart struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	// summary is always an array (possibly empty); the API carries the opaque
+	// state in encrypted_content, so an empty summary still round-trips.
+	summary := []summaryPart{}
+	if it.Summary != "" {
+		summary = append(summary, summaryPart{Type: "summary_text", Text: it.Summary})
+	}
+	return json.Marshal(struct {
+		Type      string        `json:"type"`
+		ID        string        `json:"id,omitempty"`
+		Encrypted string        `json:"encrypted_content,omitempty"`
+		Summary   []summaryPart `json:"summary"`
+	}{"reasoning", it.ID, it.Encrypted, summary})
 }
 
 type orTool struct {
@@ -67,10 +117,11 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	if hasVisionBlock(req.Messages) {
 		return nil, errUnsupportedVision()
 	}
+	replay := !p.cfg.DisableResponsesReasoning
 	body := orReq{
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
-		Input:           toResponsesInput(req.Messages),
+		Input:           toResponsesInput(req.Messages, replay),
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stream:          stream,
@@ -81,6 +132,22 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	// send it only when configured.
 	if effort := p.cfg.effort(req); req.Thinking != "disabled" && effort != "" {
 		body.Reasoning = &orReasoning{Effort: effort}
+		// Ask the API to return the opaque reasoning on each reasoning item so
+		// it can be replayed next turn (store:false has no server-side state to
+		// fall back on). Only sent alongside a reasoning request, and only when
+		// the feature is on, so an endpoint that takes neither reasoning nor this
+		// include field is never handed it.
+		if replay {
+			body.Include = []string{"reasoning.encrypted_content"}
+		}
+	}
+	// A stable per-session cache key keeps the turns of one conversation on the
+	// same cache node so the shared prefix is read back instead of re-billed.
+	// Gated on the existing cache opt-out; derived so no host change is needed.
+	if !req.DisableCache {
+		if k := p.cfg.promptCacheKey(req); k != "" {
+			body.PromptCacheKey = k
+		}
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
@@ -90,10 +157,15 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 
 // toResponsesInput flattens neutral messages into Responses input items: text
 // becomes a role message (string content), tool_use becomes a function_call, and
-// tool_result becomes a function_call_output. Thinking blocks are dropped on
-// replay (mirrors the Chat Completions adapter's default and avoids echoing
-// provider-specific reasoning state the Responses API manages itself).
-func toResponsesInput(msgs []Message) []orInputItem {
+// tool_result becomes a function_call_output.
+//
+// A thinking block is replayed as a reasoning item ONLY when it carries the
+// API's opaque reasoning (ReasoningEncrypted / ReasoningID, set by a reasoning
+// model's reply) and replay is on: that is what the Responses API needs to
+// continue a chain of thought across turns under store:false. A plain thinking
+// block (a summary with no opaque payload) is dropped, as is everything when
+// replay is off — the pre-reasoning behaviour, byte-for-byte.
+func toResponsesInput(msgs []Message, replay bool) []orInputItem {
 	var out []orInputItem
 	for _, m := range msgs {
 		role := string(m.Role)
@@ -111,6 +183,12 @@ func toResponsesInput(msgs []Message) []orInputItem {
 			switch b.Type {
 			case BlockText:
 				text.WriteString(b.Text)
+			case BlockThinking:
+				// Keep it before the message/function_call it precedes.
+				if replay && (b.ReasoningEncrypted != "" || b.ReasoningID != "") {
+					flushText()
+					out = append(out, orInputItem{Type: "reasoning", ID: b.ReasoningID, Encrypted: b.ReasoningEncrypted, Summary: b.Thinking})
+				}
 			case BlockToolUse:
 				flushText()
 				args := string(b.Input)
@@ -188,11 +266,15 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	var f struct {
 		Type string `json:"type"`
 		// output_item.added: item carries the function_call id/name.
+		// output_item.done: a reasoning item carries its id and (when
+		// include=reasoning.encrypted_content was requested) encrypted_content.
 		Item struct {
-			Type      string `json:"type"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
+			Type             string `json:"type"`
+			CallID           string `json:"call_id"`
+			Name             string `json:"name"`
+			Arguments        string `json:"arguments"`
+			ID               string `json:"id"`
+			EncryptedContent string `json:"encrypted_content"`
 		} `json:"item"`
 		Delta    string `json:"delta"` // *_text.delta / function_call_arguments.delta
 		Response struct {
@@ -217,6 +299,13 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
 			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, nil
+		}
+	case "response.output_item.done":
+		// A finished reasoning item carries the opaque payload to replay next
+		// turn. The summary text arrived through the *.delta events, so only the
+		// id and encrypted_content are taken here.
+		if f.Item.Type == "reasoning" && (f.Item.EncryptedContent != "" || f.Item.ID != "") {
+			return StreamEvent{Type: SEReasoning, ReasoningID: f.Item.ID, ReasoningEncrypted: f.Item.EncryptedContent}, true, nil
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
@@ -306,9 +395,11 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"summary"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
+			CallID           string `json:"call_id"`
+			Name             string `json:"name"`
+			Arguments        string `json:"arguments"`
+			ID               string `json:"id"`
+			EncryptedContent string `json:"encrypted_content"`
 		} `json:"output"`
 		Status            string `json:"status"`
 		IncompleteDetails *struct {
@@ -354,8 +445,16 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 					think.WriteString(c.Text)
 				}
 			}
-			if think.Len() > 0 {
-				blocks = append(blocks, ContentBlock{Type: BlockThinking, Thinking: think.String()})
+			// Keep the block when it has summary text OR an opaque payload to
+			// replay: an encrypted-content item may carry no readable summary
+			// yet still must be sent back for reasoning continuity.
+			if think.Len() > 0 || item.EncryptedContent != "" || item.ID != "" {
+				blocks = append(blocks, ContentBlock{
+					Type:               BlockThinking,
+					Thinking:           think.String(),
+					ReasoningID:        item.ID,
+					ReasoningEncrypted: item.EncryptedContent,
+				})
 			}
 		case "function_call":
 			args := item.Arguments
@@ -383,4 +482,33 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 		}
 	}
 	return Message{Role: RoleAssistant, Content: blocks}, stop, usage, nil
+}
+
+// promptCacheKey derives a stable prompt_cache_key for a Responses request.
+// OpenAI uses the key as a routing hint so the successive turns of one
+// conversation land on the same cache node, which raises the prefix cache hit
+// rate (the vendor reports it rising markedly when the key is held constant). It
+// must be stable across the turns of a session and distinct between sessions
+// whose cached prefix differs.
+//
+// Config.PromptCacheKey, when a host sets one, is used verbatim — a real session
+// id. Otherwise the key is derived from the very thing being cached: the model,
+// the static system prefix, and the tool names. That prefix is constant for the
+// life of a session and changes when the cached content changes, so the derived
+// key tracks the cache's own identity with no host wiring. The key is only a
+// routing hint — OpenAI validates the actual prefix — so a collision between two
+// sessions that genuinely share a prefix is harmless, never a correctness risk.
+func (c Config) promptCacheKey(req CompletionRequest) string {
+	if c.PromptCacheKey != "" {
+		return c.PromptCacheKey
+	}
+	h := sha256.New()
+	io.WriteString(h, c.Model)
+	h.Write([]byte{0})
+	io.WriteString(h, joinSystem(req.System[:staticBoundary(req)]))
+	for _, t := range req.Tools {
+		h.Write([]byte{0})
+		io.WriteString(h, t.Name)
+	}
+	return "corvid-" + hex.EncodeToString(h.Sum(nil)[:16])
 }
