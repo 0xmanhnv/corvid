@@ -340,6 +340,7 @@ type Session struct {
 	sessionID string
 	store     *transcript.Store
 	writer    *transcript.Writer
+	ledger    *transcript.Ledger // keyed tool-effect ledger (nil when persistence is off)
 	tasks     *tool.Manager
 	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
 
@@ -483,6 +484,7 @@ func NewSession(opts Options) *Session {
 	if opts.Transcript != nil {
 		s.store = opts.Transcript
 		s.writer = s.store.NewWriter(s.sessionID, "")
+		s.ledger = s.store.NewLedger(s.sessionID)
 	}
 	return s
 }
@@ -569,25 +571,35 @@ func (s *Session) Resume(sessionID string) error {
 	s.lastUsage = llm.Usage{}
 	s.sessionID = sessionID
 	s.writer = s.store.ResumeWriter(sessionID, transcript.LastUUID(recs))
+	s.ledger = s.store.NewLedger(sessionID)
 	s.answerInterruptedTail()
 	return nil
 }
 
-// interruptedCallText answers a tool call whose result was never recorded.
-const interruptedCallText = "Interrupted: the session stopped before a result for this call was recorded. " +
-	"The call MAY have executed. Check the current state before repeating it."
+// Resume wording for an unfinished tool call, chosen by the tool's effect class.
+const (
+	// interruptedCallText is the default (and retry_safe) answer: the call may
+	// have run, so check before repeating it. Unchanged from before the ledger.
+	interruptedCallText = "Interrupted: the session stopped before a result for this call was recorded. " +
+		"The call MAY have executed. Check the current state before repeating it."
+	// startedCallText answers a keyed call the ledger saw start but not finish:
+	// it is already started, so verify rather than blindly retry.
+	startedCallText = "Interrupted: this keyed side-effecting call had already started when the session stopped, " +
+		"but its result was never recorded. Treat it as already started — verify the current state before repeating it, do not blindly retry."
+	// verifyCallText answers a verify-class call: it cannot be keyed, so its
+	// effect must be checked before any repeat.
+	verifyCallText = "Interrupted: this side-effecting call needs verification. The session stopped before its result was recorded; " +
+		"check whether it took effect before deciding whether to repeat it."
+	// askCallText answers an ask-class call: never repeat it automatically.
+	askCallText = "Interrupted: this call must not be repeated automatically. The session stopped before its result was recorded; " +
+		"confirm before running it again."
+)
 
-// interruptedResults looks at the end of msgs for a tool exchange that did not
-// finish — an assistant turn whose tool calls are not all answered, with any
-// partial results after it — and returns the user message that answers the
-// open calls. ok is false when the conversation ends cleanly.
-//
-// The calls are answered, not dropped: a tool whose result is missing may
-// still have run, and a model that no longer sees the call would simply issue
-// it again. The result tells it to check first. Appending the message also
-// restores the pairing providers require (every tool call answered before the
-// next turn).
-func interruptedResults(msgs []llm.Message) (m llm.Message, ok bool) {
+// openToolCalls returns the tool-use blocks at the end of msgs whose results
+// were never recorded — an assistant turn whose tool calls are not all
+// answered, with any partial results after it. It returns nil when the
+// conversation ends cleanly.
+func openToolCalls(msgs []llm.Message) []llm.ContentBlock {
 	answered := map[string]bool{}
 	i := len(msgs) - 1
 	for ; i >= 0 && msgs[i].Role == llm.RoleUser && hasToolResults(msgs[i]); i-- {
@@ -598,31 +610,123 @@ func interruptedResults(msgs []llm.Message) (m llm.Message, ok bool) {
 		}
 	}
 	if i < 0 || msgs[i].Role != llm.RoleAssistant {
+		return nil
+	}
+	var open []llm.ContentBlock
+	for _, u := range msgs[i].ToolUses() {
+		if !answered[u.ID] {
+			open = append(open, u)
+		}
+	}
+	return open
+}
+
+// interruptedResults answers the open tool calls at the end of msgs with the
+// default "may have executed, check first" result, and reports ok=false when
+// the conversation ends cleanly.
+//
+// The calls are answered, not dropped: a tool whose result is missing may still
+// have run, and a model that no longer sees the call would simply issue it
+// again. The result tells it to check first. Appending the message also
+// restores the pairing providers require (every tool call answered before the
+// next turn). This is the ledger-free path; answerInterruptedTail consults the
+// effect ledger to word keyed and verify calls more precisely.
+func interruptedResults(msgs []llm.Message) (m llm.Message, ok bool) {
+	open := openToolCalls(msgs)
+	if len(open) == 0 {
 		return m, false
 	}
 	m.Role = llm.RoleUser
-	for _, u := range msgs[i].ToolUses() {
-		if answered[u.ID] {
-			continue
-		}
-		r := llm.ToolResultText(u.ID, interruptedCallText, true)
-		r.ToolError = &llm.ToolError{Name: u.Name, Code: tool.CodeInterrupted}
-		m.Content = append(m.Content, r)
+	for _, u := range open {
+		m.Content = append(m.Content, interruptedResult(u, interruptedCallText))
 	}
-	return m, len(m.Content) > 0
+	return m, true
+}
+
+// interruptedResult builds the default interrupted (error) result for an open
+// call, carrying the interrupted code and the given text.
+func interruptedResult(u llm.ContentBlock, text string) llm.ContentBlock {
+	r := llm.ToolResultText(u.ID, text, true)
+	r.ToolError = &llm.ToolError{Name: u.Name, Code: tool.CodeInterrupted}
+	return r
 }
 
 // answerInterruptedTail closes an unfinished tool exchange at the end of the
-// session's conversation (interruptedResults), in memory and in the transcript.
+// session's conversation, in memory and in the transcript. Each open call is
+// answered by its tool's effect class: a keyed call the ledger recorded as
+// finished gets its recorded result back (not re-run); a keyed call that only
+// started, or a verify/ask call, gets a worded result telling the model to
+// verify rather than blindly retry; everything else keeps the default
+// "may have executed, check first" answer.
 func (s *Session) answerInterruptedTail() {
-	m, ok := interruptedResults(s.messages)
-	if !ok {
+	open := openToolCalls(s.messages)
+	if len(open) == 0 {
 		return
+	}
+	// Load the ledger once, only when there is an open call that could use it.
+	var effects map[string]transcript.EffectRecord
+	if s.store != nil {
+		effects, _ = s.store.LoadEffects(s.sessionID)
+	}
+	m := llm.Message{Role: llm.RoleUser}
+	for _, u := range open {
+		m.Content = append(m.Content, s.answerInterruptedCall(u, effects))
 	}
 	s.messages = append(s.messages, m)
 	if s.writer != nil {
 		s.writer.RecordMessage(m, llm.Usage{})
 	}
+}
+
+// answerInterruptedCall builds the tool_result for a single open call from its
+// tool's effect class and the effect ledger.
+func (s *Session) answerInterruptedCall(u llm.ContentBlock, effects map[string]transcript.EffectRecord) llm.ContentBlock {
+	switch s.effectClass(u.Name) {
+	case tool.EffectKeyed:
+		rec, ok := effects[tool.OperationKey(u.Name, u.Input)]
+		switch {
+		case ok && rec.Status == transcript.EffectFinished:
+			// Finished: return the recorded result, so the call is not re-run.
+			return recordedResult(u, rec)
+		case ok: // started, not finished
+			return interruptedResult(u, startedCallText)
+		default: // no ledger record: no proof it ran — fall back to the default.
+			return interruptedResult(u, interruptedCallText)
+		}
+	case tool.EffectVerify:
+		return interruptedResult(u, verifyCallText)
+	case tool.EffectAsk:
+		return interruptedResult(u, askCallText)
+	default: // retry_safe, undeclared, or unknown tool: today's behaviour.
+		return interruptedResult(u, interruptedCallText)
+	}
+}
+
+// effectClass returns the effect class of the named tool in this session's
+// registry, or the empty class when the registry or the tool is absent.
+func (s *Session) effectClass(name string) tool.EffectClass {
+	if s.registry == nil {
+		return ""
+	}
+	t, ok := s.registry.Get(name)
+	if !ok {
+		return ""
+	}
+	return tool.EffectClassOf(t)
+}
+
+// recordedResult rebuilds the tool_result the ledger stored for a finished
+// keyed call, so a resume returns it verbatim instead of re-running the tool.
+func recordedResult(u llm.ContentBlock, rec transcript.EffectRecord) llm.ContentBlock {
+	content := rec.Content
+	if len(content) == 0 {
+		content = []llm.ContentBlock{llm.TextBlock("(no output)")}
+	}
+	b := llm.ContentBlock{Type: llm.BlockToolResult, ToolUseID: u.ID, Content: content, IsError: rec.IsError}
+	if rec.IsError && rec.Code != "" {
+		b.ToolError = &llm.ToolError{Name: u.Name, Code: rec.Code}
+	}
+	return b
 }
 
 func hasToolResults(m llm.Message) bool {
@@ -783,6 +887,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	}
 	if s.writer != nil {
 		in.Recorder = s.writer
+	}
+	if s.ledger != nil {
+		in.Ledger = s.ledger
 	}
 	if s.planCtrl != nil {
 		in.PermissionModeFunc = s.planCtrl.Mode
