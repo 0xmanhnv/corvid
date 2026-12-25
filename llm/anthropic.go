@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strings"
 )
 
 type anthropicProvider struct{ cfg Config }
@@ -29,6 +30,10 @@ type anthropicReq struct {
 	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
 	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
 	Stream        bool                   `json:"stream"`
+	// PrefixMismatchBehavior, when "drop_block", tells the API to drop a replayed
+	// thinking block whose preceding content changed rather than reject the turn.
+	// Sent only with the thinking-binding beta header; see thinkingPrefixOptOut.
+	PrefixMismatchBehavior string `json:"prefix_mismatch_behavior,omitempty"`
 }
 
 // anthropicThinking is the "thinking":{"type":"enabled"|"disabled"} switch.
@@ -50,6 +55,15 @@ type anthropicTool struct {
 }
 
 func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
+	return p.buildBodyFiltered(req, stream, false)
+}
+
+// buildBodyFiltered encodes the request. dropThinkingReplay forces the history
+// out as if thinking were off (reasoning blocks stripped) while leaving the
+// request's own thinking field untouched: it is the fallback for a
+// preserved-thinking 400, where a replayed thinking block's prefix changed and
+// re-sending without the blocks is the only server-agnostic way forward.
+func (p *anthropicProvider) buildBodyFiltered(req CompletionRequest, stream, dropThinkingReplay bool) ([]byte, error) {
 	maxTok := req.MaxTokens
 	if maxTok == 0 {
 		maxTok = 8192
@@ -61,13 +75,11 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	// is decided separately (thinkingField): a "disabled" the endpoint never
 	// asked for is left out rather than sent.
 	thinkingType := p.cfg.thinkingField(req)
-	thinkingEnabled := p.cfg.ThinkingType != ""
-	if req.Thinking != "" {
-		thinkingEnabled = req.Thinking != "disabled"
-	}
+	thinkingEnabled := p.cfg.thinkingEnabled(req)
+	replay := thinkingEnabled && !dropThinkingReplay
 	cache := !req.DisableCache
 	stableTTL, convTTL := cacheTTLs(req)
-	msgs, err := anthropicMessages(mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+	msgs, err := anthropicMessages(mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, replay)),
 		cache, req.VolatileTail, convTTL)
 	if err != nil {
 		return nil, err
@@ -97,6 +109,13 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	}
 	if effort := p.cfg.effort(req); effort != "" {
 		body.OutputConfig = &anthropicOutputConfig{Effort: effort}
+	}
+	// Proactive opt-out: when thinking is on and the endpoint accepts the beta,
+	// ask the API to drop a stale replayed block itself. Not sent on the fallback
+	// re-send (replay already off, nothing to drop). The matching beta header is
+	// set by send; the two must go out together, both gated on thinkingPrefixOptOut.
+	if replay && p.cfg.thinkingPrefixOptOut() {
+		body.PrefixMismatchBehavior = "drop_block"
 	}
 	return json.Marshal(body)
 }
@@ -235,17 +254,7 @@ func buildAnthropicSystem(req CompletionRequest) []anthropicSystemBlock {
 
 func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
-		if err != nil {
-			yield(StreamEvent{}, err)
-			return
-		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
-			r.Header.Set("content-type", "application/json")
-			r.Header.Set("x-api-key", p.cfg.APIKey)
-			r.Header.Set("anthropic-version", p.cfg.APIVersion)
-			r.Header.Set("accept", "text/event-stream")
-		}, "anthropic")
+		resp, err := p.post(ctx, req, true)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -283,16 +292,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 // parses the single JSON response from /v1/messages into a full assistant
 // Message, returning it with the stop reason and normalized usage.
 func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
-	if err != nil {
-		return Message{}, "", Usage{}, err
-	}
-	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
-		r.Header.Set("content-type", "application/json")
-		r.Header.Set("x-api-key", p.cfg.APIKey)
-		r.Header.Set("anthropic-version", p.cfg.APIVersion)
-		r.Header.Set("accept", "application/json")
-	}, "anthropic")
+	resp, err := p.post(ctx, req, false)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
@@ -302,6 +302,90 @@ func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest)
 		return Message{}, "", Usage{}, err
 	}
 	return parseAnthropicResponse(raw)
+}
+
+// post encodes req and sends it to /v1/messages, returning the 200 response for
+// the caller to read. On a preserved-thinking 400 — a replayed thinking block
+// whose preceding content changed, which corvid's per-turn history edits
+// routinely cause — it rebuilds the body with the thinking blocks stripped from
+// history and sends once more. That fallback needs no beta and works against any
+// endpoint, so a thinking session always makes forward progress.
+func (p *anthropicProvider) post(ctx context.Context, req CompletionRequest, stream bool) (*http.Response, error) {
+	accept := "application/json"
+	if stream {
+		accept = "text/event-stream"
+	}
+	optOut := p.cfg.thinkingEnabled(req) && p.cfg.thinkingPrefixOptOut()
+	body, err := p.buildBodyFiltered(req, stream, false)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := p.send(ctx, body, accept, optOut)
+	if err == nil || !isPreservedThinkingError(err) {
+		return resp, err
+	}
+	retry, berr := p.buildBodyFiltered(req, stream, true)
+	if berr != nil {
+		return nil, err // keep the original 400 if the rebuild fails
+	}
+	return p.send(ctx, retry, accept, false)
+}
+
+// send posts one encoded body with the Anthropic headers, adding the
+// thinking-binding beta when optOut is set (it must accompany the request's
+// prefix_mismatch_behavior field, which buildBodyFiltered sets on the same gate).
+func (p *anthropicProvider) send(ctx context.Context, body []byte, accept string, optOut bool) (*http.Response, error) {
+	return doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+		r.Header.Set("content-type", "application/json")
+		r.Header.Set("x-api-key", p.cfg.APIKey)
+		r.Header.Set("anthropic-version", p.cfg.APIVersion)
+		r.Header.Set("accept", accept)
+		if optOut {
+			r.Header.Set("anthropic-beta", thinkingBindingBeta)
+		}
+	}, "anthropic")
+}
+
+// thinkingBindingBeta is the beta that turns on prefix_mismatch_behavior.
+const thinkingBindingBeta = "thinking-binding-controls-2026-08-01"
+
+// preservedThinkingMarkers are the phrases Anthropic's 400 uses when content
+// before a replayed thinking block changed since the turn that produced it (the
+// "preserved-thinking prefix check"). Matched case-insensitively and only
+// alongside the word "thinking", so an unrelated 400 does not trigger the
+// fallback.
+var preservedThinkingMarkers = []string{
+	"prefix",
+	"preserv",  // preserved / preservation
+	"expected", // "expected `thinking`" / "expected thinking block"
+	"does not match",
+	"doesn't match",
+	"must match",
+	"unchanged",
+	"was modified",
+	"has changed",
+}
+
+// isPreservedThinkingError reports whether err is the preserved-thinking 400 and
+// so worth re-sending with the replayed thinking stripped. It requires an
+// invalid-request rejection (CodeInvalidRequest, which an oversized/overflow 400
+// is NOT — that classifies as CodeContextOverflow) whose body names the thinking
+// feature and one of the prefix-mismatch markers; a double guard against
+// LooksLikeOverflow keeps an overflow body from ever matching.
+func isPreservedThinkingError(err error) bool {
+	if !IsCode(err, CodeInvalidRequest) {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if LooksLikeOverflow(s) || !strings.Contains(s, "thinking") {
+		return false
+	}
+	for _, m := range preservedThinkingMarkers {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseAnthropicResponse decodes a non-streaming Messages API response into the

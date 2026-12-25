@@ -133,6 +133,19 @@ type Config struct {
 	// to "reasoning_effort"; for Anthropic to "output_config":{"effort":...}.
 	// Typical values: low / medium / high / max.
 	ReasoningEffort string
+	// ThinkingPrefixOptOut sends Anthropic's opt-out for the preserved-thinking
+	// prefix check ("prefix_mismatch_behavior":"drop_block" plus the
+	// anthropic-beta: thinking-binding-controls-2026-08-01 header) so the API
+	// drops a stale replayed thinking block instead of answering 400 when the
+	// content before it changed. corvid edits history on almost every turn, so a
+	// thinking-replaying session would otherwise trip that check (there is also a
+	// server-agnostic fallback that re-sends once with thinking stripped).
+	//
+	// Off by default and auto-on only for the real api.anthropic.com endpoint,
+	// where the beta is known: an arbitrary proxy or OpenAI-compatible gateway may
+	// reject an unknown beta, so set this true only for a gateway that accepts it.
+	// Anthropic format only.
+	ThinkingPrefixOptOut bool
 	// MaxTokensField selects which request key carries the output cap on
 	// FormatOpenAI (Chat Completions). "" (default) sends the classic
 	// "max_tokens"; MaxTokensFieldCompletion sends "max_completion_tokens"
@@ -324,4 +337,17 @@ func (c Config) effort(req CompletionRequest) string {
 		return req.ReasoningEffort
 	}
 	return c.ReasoningEffort
+}
+
+// thinkingPrefixOptOut reports whether to send the preserved-thinking opt-out
+// (field + beta header). On when ThinkingPrefixOptOut is set, else auto-on only
+// for the real Anthropic endpoint, where the beta is known. An unparsable or
+// third-party BaseURL gets nothing: the opt-out must never reach a proxy that
+// might reject the unknown beta.
+func (c Config) thinkingPrefixOptOut() bool {
+	if c.ThinkingPrefixOptOut {
+		return true
+	}
+	u, err := url.Parse(c.BaseURL)
+	return err == nil && u.Host == "api.anthropic.com"
 }
