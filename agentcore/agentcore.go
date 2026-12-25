@@ -350,7 +350,8 @@ type Session struct {
 	writer    *transcript.Writer
 	ledger    *transcript.Ledger // keyed tool-effect ledger (nil when persistence is off)
 	tasks     *tool.Manager
-	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
+	steer     *harness.SteerQueue // host steering channel; drained by the running loop
+	unlock    *tool.UnlockSet     // deferred-tool call gate (nil when no deferred tools)
 
 	finalOutput *harness.FinalOutput // Options.FinalOutput with its schema decoded
 	err         error                // why the session cannot run (Err); nil when it can
@@ -402,7 +403,7 @@ func NewSession(opts Options) *Session {
 			embeddedWarnings = append(embeddedWarnings, "Embedded: plan TargetMode bypassPermissions runs as dontAsk")
 		}
 	}
-	s := &Session{opts: opts}
+	s := &Session{opts: opts, steer: harness.NewSteerQueue()}
 	for _, w := range embeddedWarnings {
 		s.warn(w)
 	}
@@ -551,6 +552,25 @@ func (s *Session) SessionID() string { return s.sessionID }
 // UnlockSet returns the session's deferred-tool call gate (nil when no deferred
 // tools). Hosts Add() to it to unlock skill-gated tools at runtime.
 func (s *Session) UnlockSet() *tool.UnlockSet { return s.unlock }
+
+// Enqueue injects a host/operator follow-up into the running Prompt: the loop
+// drains it at its next step boundary and the model sees it next turn. A
+// non-empty dedupeKey collapses repeats — the same steer enqueued twice is
+// delivered once. Safe to call from another goroutine while Prompt runs; a steer
+// enqueued between Prompts rides along at the start of the next one. Returns true
+// when accepted.
+func (s *Session) Enqueue(text, dedupeKey string) bool { return s.steer.Enqueue(text, dedupeKey) }
+
+// FollowUp is like Enqueue but holds the message until the agent would otherwise
+// stop (it ended a turn with no tool calls), nudging it to keep going rather than
+// cutting into a step. Same dedupe rule as Enqueue.
+func (s *Session) FollowUp(text, dedupeKey string) bool { return s.steer.FollowUp(text, dedupeKey) }
+
+// StopAfter asks the running Prompt to end cleanly once the current model call /
+// tool step finishes: it returns normally with the partial result
+// (harness.ReasonStopAfter), not an error or a hard context cancel. A no-op when
+// no Prompt is running; the request is consumed by the run it stops.
+func (s *Session) StopAfter() { s.steer.StopAfter() }
 
 // Resume reloads a prior conversation from the transcript store, rebuilding the
 // message history and cumulative usage so the next Prompt continues it. Requires
@@ -916,6 +936,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		SpillStore:         s.opts.SpillStore,
 		TaskOutputTailOnly: s.opts.TaskOutputTailOnly,
 		Tasks:              s.tasks,
+		Steer:              s.steer,
 		BashEnv:            s.opts.BashEnv,
 		ChildCredential:    s.opts.ChildCredential,
 		PermissionMode:     s.opts.PermissionMode,

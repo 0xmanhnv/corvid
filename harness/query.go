@@ -108,6 +108,14 @@ type QueryInput struct {
 	// tool turns so the model learns when background work finishes.
 	Tasks *tool.Manager
 
+	// Steer, when non-nil, is the host's steering channel into the running loop:
+	// an operator/host follow-up enqueued mid-flight (SteerQueue.Enqueue /
+	// FollowUp) is drained at the same safe point as task notifications and
+	// appended as a user message the model sees next turn; SteerQueue.StopAfter
+	// ends the run cleanly after the current step (ReasonStopAfter). A nil queue,
+	// or one never used, leaves the loop behaving exactly as without it.
+	Steer *SteerQueue
+
 	// Todos, when non-nil, enables todo system-reminders: when the model hasn't
 	// used TodoWrite for TodoReminderTurnsSinceWrite turns (and it's been at least
 	// TodoReminderTurnsBetweenReminder turns since the last reminder), the current
@@ -526,6 +534,30 @@ func (l *loop) injectTaskNotifications() bool {
 	return true
 }
 
+// injectSteers drains host steering messages from the SteerQueue and appends them
+// to the conversation as one user message, so the model sees them next turn.
+// atStop also delivers follow-ups (messages the host asked to hold until the loop
+// would otherwise stop). Returns true if any were injected.
+func (l *loop) injectSteers(atStop bool) bool {
+	if l.in.Steer == nil {
+		return false
+	}
+	steers := l.in.Steer.drain(atStop)
+	if len(steers) == 0 {
+		return false
+	}
+	msg := llm.UserText(strings.Join(steers, "\n"))
+	l.messages = append(l.messages, msg)
+	l.record(msg, llm.Usage{})
+	return true
+}
+
+// stopAfterRequested reports whether the host asked the run to stop cleanly after
+// the current step, consuming the request so it never carries into a later run.
+func (l *loop) stopAfterRequested() bool {
+	return l.in.Steer != nil && l.in.Steer.takeStop()
+}
+
 // recordNewBoundary persists a boundary that compaction just inserted (detected
 // by a rise in the boundary-marker count). It writes the post-boundary working
 // set — the boundary marker, the summary, and the kept recent tail — as durable
@@ -832,10 +864,22 @@ func (l *loop) run() {
 				}
 			}
 			l.stopHookActive = false
+			// A host StopAfter ends the run cleanly here, with what the agent has;
+			// no pending steer or follow-up is delivered once a stop is asked.
+			if l.stopAfterRequested() {
+				l.finish(ReasonStopAfter, nil, asst.Text())
+				return
+			}
 			// Surface any background-task completions before ending the turn; if any
 			// landed, take another turn so the model can react to them.
 			if l.injectTaskNotifications() {
 				l.lastContinue = ContinueTaskNotification
+				continue
+			}
+			// Host steering: deliver pending steers and follow-ups (the loop would
+			// otherwise stop) and take another turn so the model acts on them.
+			if l.injectSteers(true) {
+				l.lastContinue = ContinueSteer
 				continue
 			}
 			// Token budget: nudge to keep working until ~90% / diminishing returns.
@@ -859,9 +903,18 @@ func (l *loop) run() {
 		// Surface any background-task completions that landed during this turn so
 		// the next model round sees them alongside the tool results.
 		l.injectTaskNotifications()
+		// Fold in any immediate host steers alongside the tool results, so the next
+		// model round sees them (follow-ups wait for a stop point).
+		l.injectSteers(false)
 		// Parent-ctx cancellation (pause / planner kill / shutdown) → real abort, no wrap-up.
 		if l.ctx.Err() != nil {
 			l.finish(ReasonAbortedTools, l.ctx.Err(), "")
+			return
+		}
+		// A host StopAfter ends the run cleanly after this step (the current tool
+		// step has finished and its results are recorded), with the partial result.
+		if l.stopAfterRequested() {
+			l.finish(ReasonStopAfter, nil, asst.Text())
 			return
 		}
 		// aborted with the parent still alive ⇒ the run's own MaxDuration deadline (on
