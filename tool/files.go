@@ -343,10 +343,10 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	content := string(data)
 	count := strings.Count(content, in.OldString)
 	if count == 0 {
-		return Errorf(fmt.Sprintf("Error: old_string not found in %s", in.FilePath)), nil
+		return Errorf(notFoundHint(in.FilePath, content, in.OldString)), nil
 	}
 	if count > 1 && !in.ReplaceAll {
-		return Errorf(fmt.Sprintf("Error: old_string is not unique in %s (%d matches); add context or set replace_all", in.FilePath, count)), nil
+		return Errorf(fmt.Sprintf("Error: old_string is not unique in %s (%d matches); add surrounding context so it matches once, or set replace_all to change every match", in.FilePath, count)), nil
 	}
 	var updated string
 	if in.ReplaceAll {
@@ -354,8 +354,130 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	} else {
 		updated = strings.Replace(content, in.OldString, in.NewString, 1)
 	}
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(updated), fileMode(path)); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
-	return Text(fmt.Sprintf("Edited %s (%d replacement(s))", in.FilePath, count)), nil
+	msg := fmt.Sprintf("Edited %s (%d replacement(s))", in.FilePath, count)
+	if d := editDiff(content, in.OldString, in.NewString); d != "" {
+		msg += "\n" + d
+	}
+	return Text(msg), nil
 }
+
+// fileMode returns path's permission bits, or 0o644 if it cannot be stat'd.
+func fileMode(path string) os.FileMode {
+	if info, err := os.Stat(path); err == nil {
+		return info.Mode().Perm()
+	}
+	return 0o644
+}
+
+// writeFileAtomic writes data to a temp file in path's directory and renames it
+// over path, so a crash mid-write cannot leave a truncated or empty file. The
+// temp file is created with mode, and removed if anything before the rename fails.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// notFoundHint builds the "old_string not found" error. When a region of content
+// matches old ignoring only whitespace/indentation, it points the model at that
+// region so it can copy the exact text; otherwise it gives the terse message.
+func notFoundHint(filePath, content, old string) string {
+	base := fmt.Sprintf("Error: old_string not found in %s", filePath)
+	if region, ok := nearMiss(content, old); ok {
+		return base + " — a near-match differing only in whitespace is here; copy it exactly:\n" + truncate(region, 1000)
+	}
+	return base
+}
+
+// nearMiss looks for a run of lines in content that equals old once each line's
+// whitespace is normalized (leading/trailing trimmed, internal runs collapsed).
+// It returns that run as it really appears in content, so the caller can show the
+// model the exact bytes to use. The common cause is an indentation mismatch.
+func nearMiss(content, old string) (string, bool) {
+	oldLines := strings.Split(old, "\n")
+	contentLines := strings.Split(content, "\n")
+	if len(oldLines) > len(contentLines) {
+		return "", false
+	}
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	want := make([]string, len(oldLines))
+	for i, l := range oldLines {
+		want[i] = norm(l)
+	}
+	for i := 0; i+len(want) <= len(contentLines); i++ {
+		match := true
+		for j := range want {
+			if norm(contentLines[i+j]) != want[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return strings.Join(contentLines[i:i+len(want)], "\n"), true
+		}
+	}
+	return "", false
+}
+
+// editDiff returns a short unified-style hunk of the first replacement: the
+// touched lines prefixed '-', the replacement prefixed '+', under a header with
+// the 1-based line the change starts at. It expands old/new to whole lines so the
+// hunk reads as a diff even when old_string is a partial line. Empty if old is
+// absent (it never is on the success path) or the hunk would be unreasonably long.
+func editDiff(content, old, new string) string {
+	idx := strings.Index(content, old)
+	if idx < 0 {
+		return ""
+	}
+	start := strings.LastIndexByte(content[:idx], '\n') + 1 // 0 when on the first line
+	end := idx + len(old)
+	if nl := strings.IndexByte(content[end:], '\n'); nl >= 0 {
+		end += nl
+	} else {
+		end = len(content)
+	}
+	before := content[start:end]
+	after := content[start:idx] + new + content[idx+len(old):end]
+	startLine := 1 + strings.Count(content[:start], "\n")
+	var b strings.Builder
+	fmt.Fprintf(&b, "@@ line %d @@\n", startLine)
+	for _, l := range strings.Split(before, "\n") {
+		b.WriteString("-" + l + "\n")
+	}
+	for _, l := range strings.Split(after, "\n") {
+		b.WriteString("+" + l + "\n")
+	}
+	diff := strings.TrimRight(b.String(), "\n")
+	if len(diff) > editDiffMax {
+		return "" // too large to be useful inline; the summary line stands alone
+	}
+	return diff
+}
+
+// editDiffMax bounds the inline diff Edit adds to its success message.
+const editDiffMax = 1500
