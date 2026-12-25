@@ -68,10 +68,14 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 		}
 		count := strings.Count(content, e.OldString)
 		if count == 0 {
-			return Errorf(fmt.Sprintf("Error in edit %d: old_string not found", i+1)), nil
+			msg := fmt.Sprintf("Error in edit %d: old_string not found", i+1)
+			if region, ok := nearMiss(content, e.OldString); ok {
+				msg += " — a near-match differing only in whitespace is here; copy it exactly:\n" + truncate(region, 1000)
+			}
+			return Errorf(msg), nil
 		}
 		if count > 1 && !e.ReplaceAll {
-			return Errorf(fmt.Sprintf("Error in edit %d: old_string is not unique (%d matches); add context or set replace_all", i+1, count)), nil
+			return Errorf(fmt.Sprintf("Error in edit %d: old_string is not unique (%d matches); add surrounding context so it matches once, or set replace_all to change every match", i+1, count)), nil
 		}
 		if e.ReplaceAll {
 			content = strings.ReplaceAll(content, e.OldString, e.NewString)
@@ -80,7 +84,7 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 		}
 		total += count
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(content), fileMode(path)); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	return Text(fmt.Sprintf("Applied %d edits to %s (%d replacement(s))", len(in.Edits), in.FilePath, total)), nil
