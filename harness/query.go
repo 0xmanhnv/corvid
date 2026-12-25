@@ -167,6 +167,10 @@ type QueryInput struct {
 	// ephemeral working-set edits (MicroCompact tool-result clearing), so the
 	// recorded transcript is the raw, full-fidelity history.
 	Recorder Recorder
+	// Ledger, when non-nil, records keyed side-effecting tool calls (see
+	// EffectLedger) so Resume can skip a call that already finished and flag one
+	// that only started. Nil keeps today's resume behaviour for every tool.
+	Ledger EffectLedger
 
 	// TokenBudget, when > 0, enables budget-driven continuation: after a turn
 	// with no tool calls, the agent is nudged to keep working until ~90% of the
@@ -338,6 +342,17 @@ type ContextView interface {
 type Recorder interface {
 	RecordMessage(m llm.Message, usage llm.Usage)
 	RecordBoundary(meta llm.BoundaryMeta)
+}
+
+// EffectLedger records keyed, side-effecting tool calls (tool.EffectKeyed) so a
+// resume can tell a call that finished from one that only started
+// (implemented in package transcript). The harness derives the operation key
+// (tool.OperationKey) and calls StartEffect before dispatching the call and
+// FinishEffect after it returns, with the result the conversation will carry.
+// Nil disables the ledger: every tool then keeps today's resume behaviour.
+type EffectLedger interface {
+	StartEffect(key, toolName, toolUseID string)
+	FinishEffect(key, toolName, toolUseID string, content []llm.ContentBlock, isError bool, code llm.Code)
 }
 
 // HookRunner is the harness's view of the hook system (implemented in package

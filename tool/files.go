@@ -33,6 +33,7 @@ func NewRead() CoreTool {
 		Permissions: allowReadOnly,
 		Run:         runRead,
 		Output:      readOutput,
+		Effect:      EffectRetrySafe,
 	})
 }
 

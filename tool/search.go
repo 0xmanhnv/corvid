@@ -32,6 +32,7 @@ func NewGlob() CoreTool {
 		Concurrent:  always,
 		Permissions: allowReadOnly,
 		Run:         runGlob,
+		Effect:      EffectRetrySafe,
 	})
 }
 
@@ -163,6 +164,7 @@ func NewGrep() CoreTool {
 		Concurrent:  always,
 		Permissions: allowReadOnly,
 		Run:         runGrep,
+		Effect:      EffectRetrySafe,
 	})
 }
 
