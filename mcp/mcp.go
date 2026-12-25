@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/0xmanhnv/corvid/llm"
@@ -66,6 +67,7 @@ type rpcRequest struct {
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      int             `json:"id"`
+	Method  string          `json:"method"` // set only on a server->client request/notification
 	Result  json.RawMessage `json:"result"`
 	Error   *rpcError       `json:"error"`
 }
@@ -105,6 +107,13 @@ func (c *conn) readLoop(r io.Reader) {
 		var resp rpcResponse
 		if err := json.Unmarshal(line, &resp); err != nil {
 			continue // notifications / non-response frames are ignored
+		}
+		// A frame carrying a method is a server->client request or notification,
+		// never a reply to one of our calls. We implement no server-initiated
+		// requests, so drop it; its id lives in a separate space and must never
+		// complete a pending client call that happens to share the number.
+		if resp.Method != "" {
+			continue
 		}
 		if resp.ID == 0 {
 			continue
@@ -164,10 +173,19 @@ func (c *conn) writeLocked(v any) error {
 
 // Client is a connection to one MCP server.
 type Client struct {
-	server string
-	conn   *conn
-	closer io.Closer
+	server   string
+	conn     *conn
+	closer   io.Closer
+	protocol string // revision the server agreed to in initialize
 }
+
+// protocolVersion is the MCP revision corvid offers in the handshake. The
+// server replies with the revision it will speak, which we record.
+//
+// TODO: negotiate against a supported range rather than a single pinned
+// revision, and add the Streamable HTTP transport + OAuth — this client is
+// stdio / in-process only (see stdio.go).
+const protocolVersion = "2025-06-18"
 
 type remoteTool struct {
 	Name         string         `json:"name"`
@@ -184,34 +202,65 @@ type remoteTool struct {
 // on with a shape the declaration does not promise.
 type StructuredContent json.RawMessage
 
-// initialize performs the MCP handshake.
+// initialize performs the MCP handshake: offer our revision, record the one the
+// server agrees to, then confirm with the initialized notification.
 func (c *Client) initialize(ctx context.Context) error {
-	_, err := c.conn.call(ctx, "initialize", map[string]any{
-		"protocolVersion": "2024-11-05",
+	raw, err := c.conn.call(ctx, "initialize", map[string]any{
+		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "corvid", "version": "0.2"},
 	})
 	if err != nil {
 		return err
 	}
+	var res struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(raw, &res) == nil && res.ProtocolVersion != "" {
+		c.protocol = res.ProtocolVersion
+	}
 	return c.conn.notify("notifications/initialized", map[string]any{})
 }
 
-// Tools lists the server's tools and adapts them to CoreTools.
+// Caps on tools/list pagination so a server (hostile or buggy) that keeps
+// handing back a nextCursor can never loop forever or exhaust memory.
+const (
+	maxToolPages = 100
+	maxTools     = 10000
+)
+
+// Tools lists the server's tools and adapts them to CoreTools. It follows the
+// nextCursor the MCP spec returns until the pages are exhausted, so tools past
+// the first page are not silently lost (bounded by maxToolPages / maxTools).
 func (c *Client) Tools(ctx context.Context) ([]tool.CoreTool, error) {
-	raw, err := c.conn.call(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
-	}
-	var res struct {
-		Tools []remoteTool `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
-	}
-	out := make([]tool.CoreTool, 0, len(res.Tools))
-	for _, rt := range res.Tools {
-		out = append(out, c.wrap(rt))
+	var out []tool.CoreTool
+	cursor := ""
+	for page := 0; page < maxToolPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		raw, err := c.conn.call(ctx, "tools/list", params)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Tools      []remoteTool `json:"tools"`
+			NextCursor string       `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, err
+		}
+		for _, rt := range res.Tools {
+			out = append(out, c.wrap(rt))
+			if len(out) >= maxTools {
+				return out, nil
+			}
+		}
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
 	}
 	return out, nil
 }
@@ -239,27 +288,128 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
+				Content           []rpcContent    `json:"content"`
 				StructuredContent json.RawMessage `json:"structuredContent"`
 				IsError           bool            `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return tool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
-			for _, blk := range res.Content {
-				text += blk.Text
-			}
-			out := tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text))}, IsError: res.IsError}
+			out := tool.Result{Content: toBlocks(tc, res.Content), IsError: res.IsError}
 			if v := structured(res.StructuredContent, rt.OutputSchema, res.IsError); v != nil {
 				out.Data = v
 			}
 			return out, nil
 		},
 	})
+}
+
+// rpcContent is one block of a tools/call result. The fields cover the MCP
+// content kinds: text, image/audio (base64 in Data), resource_link, and an
+// embedded resource (text, or base64 Blob).
+type rpcContent struct {
+	Type     string       `json:"type"`
+	Text     string       `json:"text"`
+	Data     string       `json:"data"`
+	MimeType string       `json:"mimeType"`
+	URI      string       `json:"uri"`
+	Resource *rpcResource `json:"resource"`
+}
+
+type rpcResource struct {
+	URI      string `json:"uri"`
+	MimeType string `json:"mimeType"`
+	Text     string `json:"text"`
+	Blob     string `json:"blob"`
+}
+
+// toBlocks turns a tools/call result's content into llm blocks. Text is kept
+// and Captured as before. Image and PDF content a vision model can read are
+// carried through losslessly; anything with no block shape (audio, other
+// binary) is represented by an explicit marker instead of being silently
+// dropped. Adjacent text is coalesced so the all-text case yields one block,
+// exactly as before.
+func toBlocks(tc *tool.ToolContext, content []rpcContent) []llm.ContentBlock {
+	var out []llm.ContentBlock
+	var text strings.Builder
+	flush := func() {
+		if text.Len() == 0 {
+			return
+		}
+		out = append(out, llm.TextBlock(tool.Capture(tc, text.String())))
+		text.Reset()
+	}
+	for _, c := range content {
+		switch c.Type {
+		case "text", "":
+			text.WriteString(c.Text)
+		case "image", "audio":
+			if blk, ok := binaryBlock(c.Type, c.MimeType, c.Data); ok {
+				flush()
+				out = append(out, blk)
+			} else {
+				text.WriteString(marker(c.Type, c.MimeType, c.URI, len(c.Data)))
+			}
+		case "resource_link":
+			text.WriteString(marker("resource link", c.MimeType, c.URI, 0))
+		case "resource":
+			if c.Resource == nil {
+				continue
+			}
+			switch {
+			case c.Resource.Text != "":
+				text.WriteString(c.Resource.Text)
+			default:
+				if blk, ok := binaryBlock("", c.Resource.MimeType, c.Resource.Blob); ok {
+					flush()
+					out = append(out, blk)
+				} else {
+					text.WriteString(marker("embedded resource", c.Resource.MimeType, c.Resource.URI, len(c.Resource.Blob)))
+				}
+			}
+		default:
+			text.WriteString(marker("unsupported "+c.Type, c.MimeType, c.URI, 0))
+		}
+	}
+	flush()
+	if len(out) == 0 { // keep the old shape: always at least one block
+		out = append(out, llm.TextBlock(""))
+	}
+	return out
+}
+
+// binaryBlock carries base64 content a vision model reads: a raster image or a
+// PDF. ok is false for anything else, which the caller marks rather than drops.
+func binaryBlock(kind, mime, data string) (llm.ContentBlock, bool) {
+	if data == "" {
+		return llm.ContentBlock{}, false
+	}
+	switch {
+	case kind == "image" || strings.HasPrefix(mime, "image/"):
+		if mime == "" {
+			mime = "image/png"
+		}
+		return llm.ImageBlock(mime, data), true
+	case mime == "application/pdf":
+		return llm.DocumentBlock(mime, data), true
+	}
+	return llm.ContentBlock{}, false
+}
+
+// marker is the text stand-in for content no llm block can carry, so it is
+// noted rather than lost.
+func marker(kind, mime, uri string, bytes int) string {
+	s := "[" + kind
+	if mime != "" {
+		s += " " + mime
+	}
+	if uri != "" {
+		s += " " + uri
+	}
+	if bytes > 0 {
+		s += fmt.Sprintf(", %d base64 bytes omitted", bytes)
+	}
+	return s + "]"
 }
 
 // structured returns the value to keep from a tools/call result, or nil: none
