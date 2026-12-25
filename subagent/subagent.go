@@ -57,7 +57,17 @@ type Config struct {
 	// (Run, RunWithSummary, the coordinator). One started from a tool call
 	// charges its parent's Budget (harness.ParentRun) instead.
 	Budget harness.Budget
+	// MaxConcurrency bounds how many subagents the Agent tool runs at once when
+	// the model fans out several calls in one turn. <=0 means DefaultMaxConcurrency.
+	// It is deliberately small: a fan-out must not spawn an unbounded pile of
+	// child loops (each its own model stream and process tree). Independent of
+	// the harness-wide tool concurrency cap (QueryInput.MaxConcurrency), which
+	// also still applies.
+	MaxConcurrency int
 }
+
+// DefaultMaxConcurrency is the default ceiling on concurrent subagents per turn.
+const DefaultMaxConcurrency = 4
 
 type ctxKey int
 
@@ -71,11 +81,22 @@ func depth(ctx context.Context) int {
 // ToolName is the Agent tool's name as the model sees it.
 const ToolName = "Agent"
 
+// TODO(subagent): background/resume — let a call return a handle and keep
+// running past the turn, resumable later. Out of scope here; this PR only
+// makes same-turn fan-out concurrent.
+
 // NewTool builds the "Agent" CoreTool that dispatches to a named subagent.
 func NewTool(cfg Config) tool.CoreTool {
 	if cfg.MaxDepth <= 0 {
 		cfg.MaxDepth = 3
 	}
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = DefaultMaxConcurrency
+	}
+	// Shared across every Agent call built from this config: several calls the
+	// model issues in one turn run on their own goroutines (the tool is
+	// concurrency-safe, below), and this channel caps how many run at once.
+	sem := make(chan struct{}, cfg.MaxConcurrency)
 	var names string
 	for n, d := range cfg.Agents {
 		names += fmt.Sprintf("\n- %s: %s", n, d.Description)
@@ -84,6 +105,10 @@ func NewTool(cfg Config) tool.CoreTool {
 		Name:        ToolName,
 		Description: "Delegates a self-contained sub-task to an isolated subagent that runs with its own prompt and tools, returning only its final answer. Use it to parallelize independent work or to keep large intermediate output out of the main context.",
 		Prompt:      "Available agent_type values:" + names,
+		// Several Agent calls in one turn run concurrently (bounded by sem). A
+		// subagent is context-isolated and charges the shared budget as it goes,
+		// so two running at once is safe; the description's "parallelize" is real.
+		Concurrent: func(json.RawMessage) bool { return true },
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -110,6 +135,15 @@ func NewTool(cfg Config) tool.CoreTool {
 			if !ok {
 				return tool.Errorf(fmt.Sprintf("Error: unknown agent_type %q", in.AgentType)), nil
 			}
+			// Bound the fan-out. A single call takes a slot at once (cap >= 1), so
+			// its behaviour is unchanged; siblings wait here. A parent cancel
+			// (ctx from the turn's toolCtx) releases the wait and cancels the run.
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return tool.Errorf("Error: subagent not started: " + ctx.Err().Error()), nil
+			}
+			defer func() { <-sem }()
 			text, sum, err := run(ctx, cfg, def, in.AgentType, in.Prompt, tc.WorkingDir)
 			if err != nil {
 				res := tool.Errorf("Error: subagent failed: " + err.Error())
