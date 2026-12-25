@@ -609,15 +609,22 @@ func filterThinkingBlocks(msgs []Message, thinkingEnabled bool) []Message {
 }
 
 // stripLocalFields clears the block fields that must never reach the Anthropic
-// wire: ThoughtSignature (another provider's state, see above) and ToolError
-// (local metadata about a failed call). It copies only when at least one is
-// set, so untouched history keeps sharing its backing array. Callers own the
-// returned slice; the input is never mutated — it belongs to the caller's
-// conversation state and must survive the request unchanged.
+// wire: ThoughtSignature (Gemini's state, see above), ToolError (local metadata
+// about a failed call), and ReasoningID / ReasoningEncrypted (an OpenAI
+// Responses reasoning item carried on a thinking block). Each would become an
+// unknown key on the Anthropic wire — ContentBlock is marshaled straight into
+// anthropicReq — and draw "Extra inputs are not permitted" on a transcript
+// recorded against another provider and resumed here. It copies only when at
+// least one is set, so untouched history keeps sharing its backing array.
+// Callers own the returned slice; the input is never mutated — it belongs to the
+// caller's conversation state and must survive the request unchanged.
 func stripLocalFields(content []ContentBlock) []ContentBlock {
+	set := func(b ContentBlock) bool {
+		return b.ThoughtSignature != "" || b.ToolError != nil || b.ReasoningID != "" || b.ReasoningEncrypted != ""
+	}
 	idx := -1
 	for i, b := range content {
-		if b.ThoughtSignature != "" || b.ToolError != nil {
+		if set(b) {
 			idx = i
 			break
 		}
@@ -630,6 +637,8 @@ func stripLocalFields(content []ContentBlock) []ContentBlock {
 	for i := idx; i < len(out); i++ {
 		out[i].ThoughtSignature = ""
 		out[i].ToolError = nil
+		out[i].ReasoningID = ""
+		out[i].ReasoningEncrypted = ""
 	}
 	return out
 }

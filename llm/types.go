@@ -69,6 +69,22 @@ type ContentBlock struct {
 	// Data is the opaque payload of a redacted_thinking block.
 	Data string `json:"data,omitempty"`
 
+	// ReasoningID and ReasoningEncrypted carry an OpenAI Responses API reasoning
+	// item on a thinking block so the model's chain of thought is replayed on the
+	// next request (FormatOpenAIResponses, store:false). ReasoningID is the item
+	// id; ReasoningEncrypted is the opaque reasoning the API returns under
+	// include=reasoning.encrypted_content. They round-trip through the transcript
+	// (both have JSON tags) and are emitted ONLY by the Responses adapter
+	// (toResponsesInput). The Chat Completions adapter never reads them; the
+	// Anthropic adapter clears them (stripLocalFields), because it marshals
+	// ContentBlock straight onto its wire and an unknown key inside a thinking
+	// block would draw "Extra inputs are not permitted" — the same reason
+	// ThoughtSignature is cleared there. A transcript recorded against a
+	// Responses reasoning model is thus safe to resume, summarize or sub-agent
+	// with a different provider.
+	ReasoningID        string `json:"reasoning_id,omitempty"`
+	ReasoningEncrypted string `json:"reasoning_encrypted,omitempty"`
+
 	// ToolUse: a model request to invoke a tool.
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`
