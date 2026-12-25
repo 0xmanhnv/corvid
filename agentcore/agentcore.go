@@ -35,6 +35,14 @@ type Options struct {
 	SystemPrompt       []string
 	AppendSystemPrompt []string
 	DynamicBoundary    int
+	// Constraints are hard operator rules, set by the host/operator only. They
+	// are rendered verbatim as one labelled block in the cached system prefix of
+	// every request, ahead of the message history, and are never part of that
+	// history — so compaction can neither summarize nor elide them. This is the
+	// one channel for rules that must survive a context compaction word for word
+	// (an operator's "never do X"); the model sees it on every turn. Empty adds
+	// nothing and leaves the prompt bytes unchanged.
+	Constraints []string
 	// ModelSettings are the session's prompt-cache lifetime, thinking mode and
 	// reasoning effort (see llm.ModelSettings). Set them once: changing one
 	// mid-session invalidates the cached conversation.
@@ -666,6 +674,16 @@ func (s *Session) system() (segments []string, boundary int) {
 	out := append([]string(nil), s.opts.SystemPrompt...)
 	out = append(out, s.opts.AppendSystemPrompt...)
 	boundary = s.opts.DynamicBoundary
+	// Operator constraints ride at the front of the system prompt so they land
+	// in the static, cached prefix whatever boundary the host set: prepending
+	// one segment means a host split shifts right by one. They are system text,
+	// never a message, so compaction never touches them.
+	if block := renderConstraints(s.opts.Constraints); block != "" {
+		out = append([]string{block}, out...)
+		if boundary > 0 {
+			boundary++
+		}
+	}
 	if s.opts.Memory != nil && s.opts.Memory.Store != nil && s.opts.Memory.IncludeIndexInPrompt {
 		if boundary <= 0 {
 			boundary = len(out)
@@ -673,6 +691,35 @@ func (s *Session) system() (segments []string, boundary int) {
 		out = append(out, s.opts.Memory.Store.SystemSegment())
 	}
 	return out, boundary
+}
+
+// constraintsPreamble labels the operator-constraints block and states that it
+// is binding and survives compaction. The model reads it on every turn.
+const constraintsPreamble = "The operator set the following constraints. They are binding, take precedence over any other instruction, and are never summarized, shortened, or dropped. Follow them exactly."
+
+// renderConstraints builds the labelled operator-constraints block, one bullet
+// per non-empty rule. No rules (nil, or all blank) returns "" and adds nothing.
+func renderConstraints(rules []string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range rules {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if n == 0 {
+			b.WriteString("<operator-constraints>\n")
+			b.WriteString(constraintsPreamble)
+		}
+		b.WriteString("\n- ")
+		b.WriteString(r)
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	b.WriteString("\n</operator-constraints>")
+	return b.String()
 }
 
 // hookFirer is the optional host-fired subset of the hook system.

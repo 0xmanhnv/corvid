@@ -1,12 +1,13 @@
-// Package hook provides Go-native lifecycle hooks (FR-08): callbacks at eight
+// Package hook provides Go-native lifecycle hooks (FR-08): callbacks at the
 // points of an agent's life that can observe state, block or rewrite tool calls,
 // inject context, and gate the Stop transition. A Registry implements
 // harness.HookRunner, so wiring it into a Session (Options.Hooks) needs no glue.
 //
-// The loop fires PreToolUse, PostToolUse / PostToolUseFailure and Stop;
-// agentcore.Session.Prompt fires SessionStart (on the first prompt) and
-// UserPromptSubmit; the subagent Agent tool fires SubagentStart. SessionEnd is
-// never fired for you: call FireSessionEnd when the host is done.
+// The loop fires PreToolUse, PostToolUse / PostToolUseFailure, Stop, and
+// PreCompact / PostCompact (the last two only on a turn that actually condensed
+// history); agentcore.Session.Prompt fires SessionStart (on the first prompt)
+// and UserPromptSubmit; the subagent Agent tool fires SubagentStart. SessionEnd
+// is never fired for you: call FireSessionEnd when the host is done.
 package hook
 
 import (
@@ -17,7 +18,7 @@ import (
 	"github.com/0xmanhnv/corvid/permission"
 )
 
-// EventType enumerates the eight hook points (FR-08.2).
+// EventType enumerates the hook points (FR-08.2).
 type EventType string
 
 const (
@@ -29,6 +30,10 @@ const (
 	SessionEnd         EventType = "SessionEnd"
 	Stop               EventType = "Stop"
 	SubagentStart      EventType = "SubagentStart"
+	// PreCompact fires before a compaction's summary is folded in; PostCompact
+	// after. Both fire only on a turn that actually condensed history.
+	PreCompact  EventType = "PreCompact"
+	PostCompact EventType = "PostCompact"
 )
 
 // Event is the payload passed to a hook. Which fields are set depends on Type.
@@ -41,6 +46,9 @@ type Event struct {
 	Prompt    string
 	AgentType string
 	Messages  []llm.Message
+	// PriorMessages is the before-image for PostCompact (the conversation as it
+	// stood before the summary); Messages is then the compacted result.
+	PriorMessages []llm.Message
 }
 
 // Result is a hook's response (FR-08.3).
@@ -166,4 +174,25 @@ func (r *Registry) FireSessionEnd(ctx context.Context)   { r.run(ctx, SessionEnd
 // FireSubagentStart notifies that a subagent is starting.
 func (r *Registry) FireSubagentStart(ctx context.Context, agentType string) {
 	r.run(ctx, SubagentStart, Event{AgentType: agentType})
+}
+
+// --- compaction hooks (harness.CompactionHookRunner) ---
+
+// PreCompact runs PreCompact hooks with the conversation as it stands before
+// the summary is folded in, and returns their concatenated AdditionalContext to
+// carry forward into the compacted view (empty if none).
+func (r *Registry) PreCompact(ctx context.Context, msgs []llm.Message) string {
+	var add string
+	for _, res := range r.run(ctx, PreCompact, Event{Messages: msgs}) {
+		if res.AdditionalContext != "" {
+			add += res.AdditionalContext + "\n"
+		}
+	}
+	return add
+}
+
+// PostCompact runs PostCompact hooks with the before- and after-images of the
+// compaction. Fire-and-forget.
+func (r *Registry) PostCompact(ctx context.Context, before, after []llm.Message) {
+	r.run(ctx, PostCompact, Event{Messages: after, PriorMessages: before})
 }

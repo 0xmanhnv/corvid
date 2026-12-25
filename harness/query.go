@@ -681,8 +681,10 @@ func (l *loop) run() {
 
 		// Non-destructive proactive compaction (MicroCompact → AutoCompact).
 		if l.in.Compactor != nil {
+			before := l.messages
 			l.messages = l.in.Compactor.Pre(l.ctx, l.messages, l.lastInputTokens)
 			l.absorbCompactionUsage()
+			l.messages = l.fireCompactionHooks(before, l.messages)
 			l.recordNewBoundary()
 		}
 		if l.in.Budget != nil {
@@ -725,9 +727,10 @@ func (l *loop) run() {
 			// Reactive recovery from prompt-too-long: one forced AutoCompact, then retry.
 			if l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr) && !l.hasAttemptedReactiveCompact {
 				l.hasAttemptedReactiveCompact = true
+				before := l.messages
 				if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
 					l.absorbCompactionUsage()
-					l.messages = msgs
+					l.messages = l.fireCompactionHooks(before, msgs)
 					l.recordNewBoundary()
 					l.lastContinue = ContinueReactiveCompactRetry
 					continue
