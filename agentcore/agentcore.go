@@ -927,15 +927,22 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			}
 		}
 	}
+	var reminderExtra string
+	if s.opts.SystemReminderFunc != nil {
+		reminderExtra = s.opts.SystemReminderFunc()
+	}
+	reminder := buildSystemReminder(reminderExtra)
 	userMsg := llm.UserText(input)
+	// The reminder goes with the prompt, not in a message of its own: some
+	// endpoints refuse two user messages in a row. The loop adds it again only if
+	// a compaction drops it.
+	if !harness.HoldsReminder(llm.MessagesForAPI(s.messages), reminder) {
+		userMsg.Content = append(userMsg.Content, llm.TextBlock(reminder))
+	}
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
 		ctx = transcript.WithSessionID(ctx, s.sessionID)
-	}
-	var reminderExtra string
-	if s.opts.SystemReminderFunc != nil {
-		reminderExtra = s.opts.SystemReminderFunc()
 	}
 	system, boundary := s.system()
 	in := harness.QueryInput{
@@ -945,7 +952,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		ModelSettings:      s.opts.ModelSettings,
 		Constraints:        renderConstraints(s.opts.Constraints),
 		Messages:           s.messages,
-		SystemReminder:     buildSystemReminder(reminderExtra),
+		SystemReminder:     reminder,
 		WorkingFrame:       s.opts.WorkingFrame,
 		Tracer:             s.opts.Tracer,
 		Tools:              s.registry,

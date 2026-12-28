@@ -77,7 +77,7 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Changed
 
-- **The date reminder is part of the conversation.** It is added once as a user message, and
+- **The date reminder is part of the conversation.** It is sent once with the prompt, and
   again only when its text changes or a compaction drops it. Before, it moved with the
   latest message, so an earlier message changed at every step and newer Claude models lost
   the thinking that followed. `Session.Messages` and the transcript now hold it.

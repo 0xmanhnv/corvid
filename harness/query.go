@@ -1276,36 +1276,37 @@ func (l *loop) requestMessages() []llm.Message {
 	return llm.MessagesForAPI(l.messages)
 }
 
-// keepReminderInView adds the system reminder to the history when the latest
-// reminder the next request would hold is not it. Reminders are told from other
-// text by their first two lines, which stay the same when the rest changes.
+// keepReminderInView adds the system reminder to the history when the next
+// request would not hold it.
 func (l *loop) keepReminderInView() {
-	want := l.in.SystemReminder
-	if want == "" {
+	if l.in.SystemReminder == "" || HoldsReminder(l.requestMessages(), l.in.SystemReminder) {
 		return
 	}
-	lead := want
-	if parts := strings.SplitAfterN(want, "\n", 3); len(parts) == 3 {
+	msg := llm.UserText(l.in.SystemReminder)
+	l.messages = append(l.messages, msg)
+	l.record(msg, llm.Usage{})
+}
+
+// HoldsReminder reports whether reminder is the latest system reminder in msgs.
+// An older version of it does not count: versions are recognised by their first
+// two lines, which stay the same when the rest changes. A host that writes the
+// reminder into its own message uses it to say each version once.
+func HoldsReminder(msgs []llm.Message, reminder string) bool {
+	lead := reminder
+	if parts := strings.SplitAfterN(reminder, "\n", 3); len(parts) == 3 {
 		lead = parts[0] + parts[1]
 	}
-	view := l.requestMessages()
-	for i := len(view) - 1; i >= 0; i-- {
-		if view[i].Role != llm.RoleUser {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != llm.RoleUser {
 			continue
 		}
-		for k := len(view[i].Content) - 1; k >= 0; k-- {
-			if b := view[i].Content[k]; b.Type == llm.BlockText && strings.HasPrefix(b.Text, lead) {
-				if b.Text == want {
-					return
-				}
-				i = 0 // an older text: say the new one
-				break
+		for k := len(msgs[i].Content) - 1; k >= 0; k-- {
+			if b := msgs[i].Content[k]; b.Type == llm.BlockText && strings.HasPrefix(b.Text, lead) {
+				return b.Text == reminder
 			}
 		}
 	}
-	msg := llm.UserText(want)
-	l.messages = append(l.messages, msg)
-	l.record(msg, llm.Usage{})
+	return false
 }
 
 func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {

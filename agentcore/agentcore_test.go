@@ -70,8 +70,7 @@ func TestEndToEnd(t *testing.T) {
 	if atomic.LoadInt32(&calls) != 2 {
 		t.Fatalf("model calls=%d", calls)
 	}
-	// The question, the date reminder, the call, its result, the answer.
-	if len(s.Messages()) != 5 {
+	if len(s.Messages()) != 4 {
 		t.Fatalf("messages=%d", len(s.Messages()))
 	}
 }

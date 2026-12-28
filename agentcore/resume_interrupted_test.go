@@ -265,8 +265,8 @@ func TestResumeKeepsAnInterruptedToolCall(t *testing.T) {
 	if err := again.Resume("sess"); err != nil {
 		t.Fatal(err)
 	}
-	if got := again.Messages(); len(got) != 6 || got[2].Content[0].ToolUseID != "d1" {
-		t.Fatalf("second resume = %d messages, want 6 (one is the date reminder) with the synthetic result third: %+v", len(got), got)
+	if got := again.Messages(); len(got) != 5 || got[2].Content[0].ToolUseID != "d1" {
+		t.Fatalf("second resume = %d messages, want 5 with the synthetic result third: %+v", len(got), got)
 	}
 }
 
@@ -306,7 +306,7 @@ func TestResumeSurvivesATornFinalLine(t *testing.T) {
 	if err := again.Resume("sess"); err != nil {
 		t.Fatalf("second resume: %v", err)
 	}
-	if len(again.Messages()) != 5 { // one is the date reminder
-		t.Fatalf("second resume loaded %d messages, want 5", len(again.Messages()))
+	if len(again.Messages()) != 4 {
+		t.Fatalf("second resume loaded %d messages, want 4", len(again.Messages()))
 	}
 }

@@ -58,22 +58,22 @@ func TestTranscriptPersistAndResume(t *testing.T) {
 	}
 	drainPrompt(t, s, "first question")
 
-	// On-disk records: user, the date reminder, assistant; the assistant carries usage.
+	// On-disk records: user + assistant, assistant carries usage.
 	recs, err := store.Load(store.MainPath(sid))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if len(recs) != 3 {
-		t.Fatalf("records=%d, want 3", len(recs))
+	if len(recs) != 2 {
+		t.Fatalf("records=%d, want 2", len(recs))
 	}
-	if recs[0].Message.Role != llm.RoleUser || recs[2].Message.Role != llm.RoleAssistant {
-		t.Fatalf("roles=%v,%v", recs[0].Message.Role, recs[2].Message.Role)
+	if recs[0].Message.Role != llm.RoleUser || recs[1].Message.Role != llm.RoleAssistant {
+		t.Fatalf("roles=%v,%v", recs[0].Message.Role, recs[1].Message.Role)
 	}
-	if recs[2].ParentUUID != recs[1].UUID || recs[1].ParentUUID != recs[0].UUID {
-		t.Fatal("records are not chained")
+	if recs[1].ParentUUID != recs[0].UUID {
+		t.Fatal("assistant record not chained to user record")
 	}
-	if recs[2].Usage == nil || recs[2].Usage.OutputTokens != 5 {
-		t.Fatalf("assistant usage = %+v, want output=5", recs[2].Usage)
+	if recs[1].Usage == nil || recs[1].Usage.OutputTokens != 5 {
+		t.Fatalf("assistant usage = %+v, want output=5", recs[1].Usage)
 	}
 
 	// Resume into a fresh Session and verify history is rebuilt.
@@ -90,20 +90,24 @@ func TestTranscriptPersistAndResume(t *testing.T) {
 	if err := resumed.Resume(sid); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	if len(resumed.Messages()) != 3 {
-		t.Fatalf("resumed messages=%d, want 3", len(resumed.Messages()))
+	if len(resumed.Messages()) != 2 {
+		t.Fatalf("resumed messages=%d, want 2", len(resumed.Messages()))
 	}
-	if got := resumed.Messages()[2].Text(); got != "first answer" {
+	if got := resumed.Messages()[1].Text(); got != "first answer" {
 		t.Fatalf("resumed assistant text=%q", got)
 	}
 
 	// Continue the resumed conversation; new records append to the same file.
 	drainPrompt(t, resumed, "second question")
 	recs2, _ := store.Load(store.MainPath(sid))
-	if len(recs2) != 5 { // the reminder of the same day is not said again
-		t.Fatalf("records after continue=%d, want 5", len(recs2))
+	if len(recs2) != 4 {
+		t.Fatalf("records after continue=%d, want 4", len(recs2))
 	}
-	if recs2[3].ParentUUID != recs2[2].UUID {
+	// The day has not changed, so the reminder of the first prompt still stands.
+	if a, b := len(recs2[0].Message.Content), len(recs2[2].Message.Content); a != 2 || b != 1 {
+		t.Fatalf("the prompts have %d and %d blocks, want the date with the first only", a, b)
+	}
+	if recs2[2].ParentUUID != recs2[1].UUID {
 		t.Fatal("continued chain broken across resume")
 	}
 }
