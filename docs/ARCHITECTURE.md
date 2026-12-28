@@ -253,7 +253,7 @@ flowchart TD
 ```
 
 Two details make this robust: input is **coerced** before validation (common
-mistypings like a number sent as a string are repaired, `tool.CoerceInput`), and
+mistypings like a number sent as a string are repaired, `tool.RepairInput`), and
 **every** tool's output — built-in, MCP, custom, or host — passes through one output
 cap so no single tool can overflow the context window.
 

@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// CoerceInput repairs the common ways a model mistypes tool arguments, by the
-// declared schema, before the input is validated:
+// CoerceInput is RepairInput for a tool without rules of its own. Of the types
+// a model mistypes it repairs:
 //
 //   - a string where an integer or number is declared, when the whole string
 //     is that number (no partial parses), within minimum/maximum when set;
@@ -20,31 +20,18 @@ import (
 //   - a single object where an array of objects is declared, as a one-element
 //     array.
 //
-// Nothing else changes: a float is never truncated to an integer and free
-// text is never read as a number. It returns the input to use (raw itself
-// when nothing changed) and one note per repair, such as
+// Nothing that changes meaning is repaired: a float is never truncated to an
+// integer and free text is never read as a number. It returns the input to use
+// (raw itself when nothing changed) and one note per repair, such as
 // "limit: string \"20\" read as integer 20".
 func CoerceInput(schema map[string]any, raw json.RawMessage) (json.RawMessage, []string) {
-	if schema == nil || len(raw) == 0 {
-		return raw, nil
-	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return raw, nil
-	}
-	var notes []string
-	out := coerceValue(schema, v, "", &notes)
-	if len(notes) == 0 {
-		return raw, nil
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return raw, nil
-	}
-	return b, notes
+	out, notes, _ := RepairInput(schema, raw, InputRules{})
+	return out, notes
 }
 
-func coerceValue(schema map[string]any, v any, path string, notes *[]string) any {
+// value repairs v, sent where schema is declared: the types first, then what
+// is inside it.
+func (r *repairer) value(schema map[string]any, v any, path string) any {
 	typ, _ := schema["type"].(string)
 	switch typ {
 	case "integer", "number":
@@ -56,7 +43,7 @@ func coerceValue(schema map[string]any, v any, path string, notes *[]string) any
 		if !ok || !inRange(schema, n) {
 			return v
 		}
-		*notes = append(*notes, fmt.Sprintf("%s: string %q read as %s %s", at(path), s, typ, strconv.FormatFloat(n, 'f', -1, 64)))
+		r.note(path, "string %q read as %s %s", s, typ, strconv.FormatFloat(n, 'f', -1, 64))
 		return n
 	case "boolean":
 		s, ok := v.(string)
@@ -65,10 +52,10 @@ func coerceValue(schema map[string]any, v any, path string, notes *[]string) any
 		}
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "true":
-			*notes = append(*notes, fmt.Sprintf("%s: string %q read as boolean true", at(path), s))
+			r.note(path, "string %q read as boolean true", s)
 			return true
 		case "false":
-			*notes = append(*notes, fmt.Sprintf("%s: string %q read as boolean false", at(path), s))
+			r.note(path, "string %q read as boolean false", s)
 			return false
 		}
 		return v
@@ -77,22 +64,23 @@ func coerceValue(schema map[string]any, v any, path string, notes *[]string) any
 			var parsed any
 			if json.Unmarshal([]byte(strings.TrimSpace(s)), &parsed) == nil {
 				if arr, ok := parsed.([]any); ok {
-					*notes = append(*notes, fmt.Sprintf("%s: JSON array sent as a string, read as the array", at(path)))
+					r.note(path, "JSON array sent as a string, read as the array")
 					v = arr
 				}
 			}
 		}
 		items, _ := schema["items"].(map[string]any)
 		if m, ok := v.(map[string]any); ok && items != nil && items["type"] == "object" {
-			*notes = append(*notes, fmt.Sprintf("%s: single object read as a one-element array", at(path)))
+			r.note(path, "single object read as a one-element array")
 			v = []any{m}
 		}
+		v = r.listOfOne(items, v, path)
 		arr, ok := v.([]any)
 		if !ok || items == nil {
 			return v
 		}
 		for i, el := range arr {
-			arr[i] = coerceValue(items, el, fmt.Sprintf("%s[%d]", path, i), notes)
+			arr[i] = r.value(items, el, fmt.Sprintf("%s[%d]", path, i))
 		}
 		return arr
 	case "object", "":
@@ -100,7 +88,7 @@ func coerceValue(schema map[string]any, v any, path string, notes *[]string) any
 			var parsed any
 			if json.Unmarshal([]byte(strings.TrimSpace(s)), &parsed) == nil {
 				if m, ok := parsed.(map[string]any); ok {
-					*notes = append(*notes, fmt.Sprintf("%s: JSON object sent as a string, read as the object", at(path)))
+					r.note(path, "JSON object sent as a string, read as the object")
 					v = m
 				}
 			}
@@ -109,11 +97,8 @@ func coerceValue(schema map[string]any, v any, path string, notes *[]string) any
 		if !ok {
 			return v
 		}
-		props, _ := schema["properties"].(map[string]any)
-		for key, val := range m {
-			if ps, ok := props[key].(map[string]any); ok {
-				m[key] = coerceValue(ps, val, join(path, key), notes)
-			}
+		if props, _ := schema["properties"].(map[string]any); len(props) > 0 {
+			r.object(schema, props, m, path)
 		}
 		return m
 	}
