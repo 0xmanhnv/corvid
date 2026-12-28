@@ -2,6 +2,7 @@ package agentcore
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"os"
 	"strings"
@@ -13,6 +14,125 @@ import (
 	"github.com/0xmanhnv/corvid/tool"
 	"github.com/0xmanhnv/corvid/transcript"
 )
+
+// keyedDeploy is a side-effecting keyed tool for the resume ledger tests.
+func keyedDeploy() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name:   "Deploy",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{"env": map[string]any{"type": "string"}}},
+		Effect: tool.EffectKeyed,
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
+			return tool.Text("deployed"), nil
+		},
+	})
+}
+
+// resumeWithOpenCall records a user turn and an unanswered keyed tool call, then
+// builds a resumed session over the given store whose registry holds the tool.
+func resumeWithOpenCall(t *testing.T, store *transcript.Store, input string) *Session {
+	t.Helper()
+	w := store.NewWriter("sess", "")
+	w.RecordMessage(llm.UserText("ship it"), llm.Usage{})
+	w.RecordMessage(llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockToolUse, ID: "d1", Name: "Deploy", Input: []byte(input)},
+	}}, llm.Usage{})
+	if err := w.Err(); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{SystemPrompt: []string{"go"}, PermissionMode: permission.ModeBypass, Transcript: store,
+		Tools:                  []tool.CoreTool{keyedDeploy()},
+		DisableBackgroundTasks: true,
+		Deps:                   harness.QueryDeps{CallModel: usageModel(llm.Usage{InputTokens: 1, OutputTokens: 1})}}
+	s := NewSession(opts)
+	t.Cleanup(func() { s.Close() })
+	if err := s.Resume("sess"); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// A keyed call the ledger recorded as finished is NOT re-run on resume: its
+// recorded result comes back, not the "may have executed" message.
+func TestResumeReturnsFinishedKeyedResult(t *testing.T) {
+	store := transcript.NewStore(t.TempDir())
+	input := `{"env":"prod"}`
+	store.NewLedger("sess").FinishEffect(
+		tool.OperationKey("d1", "Deploy", json.RawMessage(input)),
+		"Deploy", "d1", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
+
+	s := resumeWithOpenCall(t, store, input)
+	r := s.Messages()[2].Content[0]
+	if r.ToolUseID != "d1" || r.IsError || r.Content[0].Text != "deployed ok" {
+		t.Fatalf("resumed result = %+v, want the recorded result returned, not re-run", r)
+	}
+}
+
+// The ledger holds the input a call ran with, the transcript the one the model
+// wrote. A call whose input was repaired is still known as finished; one a hook
+// rewrote is known by its id only, which proves that it started.
+func TestResumeFindsACallWhoseInputWasChanged(t *testing.T) {
+	for _, c := range []struct{ name, wrote, ran, want string }{
+		{"repaired", `{"Env":"prod"}`, `{"env":"prod"}`, "deployed ok"},
+		{"rewritten by a hook", `{"env":"prod"}`, `{"env":"staging"}`, "already started"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := transcript.NewStore(t.TempDir())
+			store.NewLedger("sess").FinishEffect(tool.OperationKey("d1", "Deploy", json.RawMessage(c.ran)),
+				"Deploy", "d1", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
+			r := resumeWithOpenCall(t, store, c.wrote).Messages()[2].Content[0]
+			if !strings.Contains(r.Content[0].Text, c.want) {
+				t.Fatalf("answer = %q, want %q", r.Content[0].Text, c.want)
+			}
+		})
+	}
+}
+
+// The same request made twice is two operations: the first one's result is never
+// given as the answer to the second, cut off in the middle.
+func TestResumeDoesNotAnswerWithAnEarlierEqualCall(t *testing.T) {
+	store := transcript.NewStore(t.TempDir())
+	input := json.RawMessage(`{"env":"prod"}`)
+	l := store.NewLedger("sess")
+	l.FinishEffect(tool.OperationKey("d0", "Deploy", input), "Deploy", "d0", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
+	l.StartEffect(tool.OperationKey("d1", "Deploy", input), "Deploy", "d1")
+	r := resumeWithOpenCall(t, store, string(input)).Messages()[2].Content[0]
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "already started") {
+		t.Fatalf("answer = %+v, want one that asks to verify", r)
+	}
+}
+
+// A keyed call the ledger saw start but not finish is surfaced as already
+// started — verify, not blindly retried.
+func TestResumeFlagsStartedKeyedCall(t *testing.T) {
+	store := transcript.NewStore(t.TempDir())
+	input := `{"env":"prod"}`
+	store.NewLedger("sess").StartEffect(tool.OperationKey("d1", "Deploy", json.RawMessage(input)), "Deploy", "d1")
+
+	s := resumeWithOpenCall(t, store, input)
+	r := s.Messages()[2].Content[0]
+	if r.ToolUseID != "d1" || !r.IsError || r.ToolError.Code != tool.CodeInterrupted {
+		t.Fatalf("resumed result = %+v, want an interrupted error", r)
+	}
+	for _, want := range []string{"already started", "verify"} {
+		if !strings.Contains(r.Content[0].Text, want) {
+			t.Fatalf("result text %q does not say %q", r.Content[0].Text, want)
+		}
+	}
+}
+
+// A keyed call with no ledger record at all (no proof it began) falls back to
+// today's "may have executed" answer.
+func TestResumeKeyedCallWithNoLedgerFallsBack(t *testing.T) {
+	store := transcript.NewStore(t.TempDir())
+	s := resumeWithOpenCall(t, store, `{"env":"prod"}`)
+	r := s.Messages()[2].Content[0]
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "MAY have executed") {
+		t.Fatalf("resumed result = %+v, want the default interrupted answer", r)
+	}
+}
 
 func TestInterruptedResults(t *testing.T) {
 	user := llm.UserText("q")

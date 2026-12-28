@@ -32,6 +32,11 @@ const (
 	// SERedactedThinking carries one whole redacted_thinking block; Text is its
 	// opaque data. The accumulator keeps it as a BlockRedactedThinking block.
 	SERedactedThinking StreamEventType = "redacted_thinking"
+	// SEReasoning carries a finished OpenAI Responses reasoning item (its id and
+	// opaque encrypted_content) so it can be replayed next turn. The accumulator
+	// attaches it to the thinking block in flight. Emitted only by the Responses
+	// adapter; ReasoningID / ReasoningEncrypted on the event carry the payload.
+	SEReasoning StreamEventType = "reasoning"
 )
 
 // StreamEvent is one normalized model-level streaming event (FR-03.5).
@@ -48,6 +53,12 @@ type StreamEvent struct {
 	// parallel calls); elsewhere it is 0 and consumers fall back to the most
 	// recently started call.
 	ToolIndex int
+	// ReasoningID and ReasoningEncrypted carry an OpenAI Responses reasoning
+	// item on an SEReasoning event (its id and opaque encrypted_content). The
+	// accumulator attaches them to the thinking block in flight so they persist
+	// on the assembled ContentBlock for replay. Empty on every other event.
+	ReasoningID        string
+	ReasoningEncrypted string
 	// Usage arrives on message_start and message_delta. For FormatAnthropic the
 	// two ECHO the input side (input_tokens, cache read/creation) rather than
 	// partitioning it, so folding them with Usage.Add double-counts those
@@ -133,6 +144,19 @@ type Config struct {
 	// to "reasoning_effort"; for Anthropic to "output_config":{"effort":...}.
 	// Typical values: low / medium / high / max.
 	ReasoningEffort string
+	// ThinkingPrefixOptOut sends Anthropic's opt-out for the preserved-thinking
+	// prefix check ("prefix_mismatch_behavior":"drop_block" plus the
+	// anthropic-beta: thinking-binding-controls-2026-08-01 header) so the API
+	// drops a stale replayed thinking block instead of answering 400 when the
+	// content before it changed. corvid edits history on almost every turn, so a
+	// thinking-replaying session would otherwise trip that check (there is also a
+	// server-agnostic fallback that re-sends once with thinking stripped).
+	//
+	// Off by default and auto-on only for the real api.anthropic.com endpoint,
+	// where the beta is known: an arbitrary proxy or OpenAI-compatible gateway may
+	// reject an unknown beta, so set this true only for a gateway that accepts it.
+	// Anthropic format only.
+	ThinkingPrefixOptOut bool
 	// MaxTokensField selects which request key carries the output cap on
 	// FormatOpenAI (Chat Completions). "" (default) sends the classic
 	// "max_tokens"; MaxTokensFieldCompletion sends "max_completion_tokens"
@@ -157,6 +181,22 @@ type Config struct {
 	// other formats (FormatAnthropic always marks, unless a request sets
 	// DisableCache).
 	CacheControl bool
+
+	// PromptCacheKey, when set, is sent verbatim as the Responses request's
+	// prompt_cache_key (FormatOpenAIResponses only) — a host's real session id.
+	// Left empty, a stable key is derived from the cached prefix (model, static
+	// system prompt, tool names) so successive turns share a cache node without
+	// any host wiring. See Config.promptCacheKey. Gated by DisableCache; ignored
+	// by the Anthropic and Chat Completions formats.
+	PromptCacheKey string
+	// DisableResponsesReasoning turns OFF cross-turn reasoning continuity on
+	// FormatOpenAIResponses: the adapter then neither asks the API for the opaque
+	// reasoning (include=reasoning.encrypted_content) nor replays reasoning items
+	// on later turns — the pre-reasoning behaviour, byte-for-byte. Default (false)
+	// keeps continuity on, which improves accuracy and cache hits on OpenAI
+	// reasoning models. Set it for a Responses-compatible endpoint that rejects
+	// the include field. Ignored by the other formats.
+	DisableResponsesReasoning bool
 
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }
@@ -324,4 +364,17 @@ func (c Config) effort(req CompletionRequest) string {
 		return req.ReasoningEffort
 	}
 	return c.ReasoningEffort
+}
+
+// thinkingPrefixOptOut reports whether to send the preserved-thinking opt-out
+// (field + beta header). On when ThinkingPrefixOptOut is set, else auto-on only
+// for the real Anthropic endpoint, where the beta is known. An unparsable or
+// third-party BaseURL gets nothing: the opt-out must never reach a proxy that
+// might reject the unknown beta.
+func (c Config) thinkingPrefixOptOut() bool {
+	if c.ThinkingPrefixOptOut {
+		return true
+	}
+	u, err := url.Parse(c.BaseURL)
+	return err == nil && u.Host == "api.anthropic.com"
 }

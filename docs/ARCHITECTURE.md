@@ -67,8 +67,8 @@ Three principles are wired into the structure and worth stating up front:
 
 - **The host owns the prompt.** The SDK injects no preset system prompt; it only
   ever adds a small `<system-reminder>` carrying the current date plus anything the
-  host opts into (`agentcore.buildSystemReminder`), appended to the last user
-  message of each request so it never moves the cached prefix. Scenario prompts live in
+  host opts into (`agentcore.buildSystemReminder`), added to the conversation once and again only
+  when its text changes or a compaction drops it, so it never moves the cached prefix. Scenario prompts live in
   `examples/`, never in the core.
 - **Tools fail closed.** A tool built through `tool.Build` defaults to *not*
   read-only, *not* concurrency-safe, and *approval-required* (`tool/tool.go`). A
@@ -253,7 +253,7 @@ flowchart TD
 ```
 
 Two details make this robust: input is **coerced** before validation (common
-mistypings like a number sent as a string are repaired, `tool.CoerceInput`), and
+mistypings like a number sent as a string are repaired, `tool.RepairInput`), and
 **every** tool's output — built-in, MCP, custom, or host — passes through one output
 cap so no single tool can overflow the context window.
 

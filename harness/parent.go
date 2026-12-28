@@ -19,6 +19,7 @@ type ParentRun struct {
 	Allowed            []string
 	Disallowed         []string
 	BashEnv            []string
+	ChildCredential    *tool.Credential
 	ToolOutputDir      string
 	MaxToolOutputChars int
 	TaskOutputTailOnly bool
@@ -34,6 +35,9 @@ type ParentRun struct {
 	// ModelSettings are the calling run's cache lifetime, thinking mode and
 	// effort, so a child is sent the same way unless it is configured itself.
 	ModelSettings llm.ModelSettings
+	// Constraints is the operator-constraints segment of the calling run; a child
+	// gets it ahead of its own prompt. "" when the host set no rule.
+	Constraints string
 }
 
 type parentKey struct{}
@@ -70,6 +74,7 @@ func (l *loop) parentRun(mode permission.Mode) ParentRun {
 		Allowed:            l.in.Allowed,
 		Disallowed:         l.in.Disallowed,
 		BashEnv:            l.in.BashEnv,
+		ChildCredential:    l.in.ChildCredential,
 		ToolOutputDir:      l.in.ToolOutputDir,
 		MaxToolOutputChars: l.in.MaxToolOutputChars,
 		TaskOutputTailOnly: l.in.TaskOutputTailOnly,
@@ -81,6 +86,7 @@ func (l *loop) parentRun(mode permission.Mode) ParentRun {
 		Policy:             l.in.Policy,
 		Budget:             l.in.Budget,
 		ModelSettings:      l.in.ModelSettings,
+		Constraints:        l.in.Constraints,
 	}
 }
 

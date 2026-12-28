@@ -112,7 +112,7 @@ func TestChildEnvAllowlistPerSession(t *testing.T) {
 		t.Fatalf("managed bash: finished=%v err=%v out=%q", finished, err, out)
 	}
 	cmd := exec.Command("true")
-	if err := prepareChild(cmd, nil, true, true); err != nil || envValue(cmd.Env, "CHILDPROC_TEST_TOKEN") != "" || len(cmd.Env) == 0 {
+	if err := prepareChild(cmd, nil, true, true, nil); err != nil || envValue(cmd.Env, "CHILDPROC_TEST_TOKEN") != "" || len(cmd.Env) == 0 {
 		t.Fatalf("prepareChild with allowlist: err=%v env=%v", err, cmd.Env)
 	}
 }
@@ -167,7 +167,7 @@ func TestChildProcessDeny(t *testing.T) {
 		t.Fatalf("Spawn must be refused, got %v", err)
 	}
 	if ptySupported() {
-		if _, err := m.openSession("cat", "", nil, false, 24, 80, "hands-free", nil); !errors.Is(err, deny) {
+		if _, err := m.openSession("cat", "", nil, false, nil, 24, 80, "hands-free", nil); !errors.Is(err, deny) {
 			t.Fatalf("shell session must be refused, got %v", err)
 		}
 	}

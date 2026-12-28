@@ -63,11 +63,14 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	// here, where the only possible answer is a generic error. The schema is
 	// still advertised to the model either way — see tool.Spec.RawInput.
 	// Before the check, the common mistypings are repaired by the schema (a
-	// number or a JSON array sent as a string, see tool.CoerceInput); the
+	// number sent as a string, taskId for task_id, see tool.RepairInput); the
 	// repairs travel on the call's context so the host can count them.
 	var coerced []string
 	if !acceptsRawInput(t) {
-		input, coerced = tool.CoerceInput(t.InputSchema(), input)
+		var err error
+		if input, coerced, err = tool.RepairFor(t, input); err != nil {
+			return fail("Error: invalid tool input: "+err.Error(), tool.CodeInvalidInput), nil
+		}
 		if err := tool.ValidateInput(t.InputSchema(), input); err != nil {
 			return fail("Error: invalid tool input: "+err.Error(), tool.CodeInvalidInput), nil
 		}
@@ -138,9 +141,20 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 		Env:            l.in.BashEnv,
 
 		ChildEnvAllowlist: pol.ChildEnv == permission.ChildEnvAllowlist,
+		ChildCredential:   l.in.ChildCredential,
 	}
 	tc.RunDeferred = func(ctx context.Context, inner tool.CoreTool, innerInput json.RawMessage) (tool.Result, error) {
 		return l.runDeferred(ctx, pc, inner, innerInput, tc)
+	}
+	// Effect ledger: for a keyed side-effecting tool, write a start record from
+	// the input as finally dispatched, so a resume can tell a finished call from
+	// one that only started. Keyed only — other classes need no ledger; the
+	// resume path picks their wording from the class alone. The key is derived by
+	// the harness, not the model (tool.OperationKey).
+	var effKey string
+	if l.in.Ledger != nil && tool.EffectClassOf(t) == tool.EffectKeyed {
+		effKey = tool.OperationKey(use.ID, name, input)
+		l.in.Ledger.StartEffect(effKey, name, use.ID)
 	}
 	// toolCtx carries the run's MaxDuration deadline, so a tool that overruns the
 	// wall-clock budget is interrupted here (the turn loop then enters wrap-up). During
@@ -170,6 +184,13 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	// output a tool already spilled/truncated carries a marker and is left
 	// untouched, so this never double-truncates or double-spills.
 	res = capOutput(tc, res)
+	// Finish record with the result the conversation will carry, written before
+	// the tool_result reaches the conversation: a crash in that gap still leaves
+	// proof the effect completed, which is the window a resume would otherwise
+	// re-run in.
+	if effKey != "" {
+		l.in.Ledger.FinishEffect(effKey, name, use.ID, res.Content, res.IsError, res.ErrorCode)
+	}
 	if r, ok := res.Data.(SubagentUsageReporter); ok {
 		l.addSubagentUsage(r.SubagentUsage())
 	}
@@ -279,7 +300,10 @@ func (l *loop) runDeferred(ctx context.Context, pc permission.Context, t tool.Co
 		return l.callDeferred(ctx, pol, t, name, input, tc, nil)
 	}
 	if !acceptsRawInput(t) {
-		input, _ = tool.CoerceInput(t.InputSchema(), input)
+		var err error
+		if input, _, err = tool.RepairFor(t, input); err != nil {
+			return refuse("Error: invalid input for "+name+": "+err.Error(), tool.CodeInvalidInput)
+		}
 	}
 	if err := validate(input); err != nil {
 		return refuse("Error: invalid input for "+name+": "+err.Error(), tool.CodeInvalidInput)

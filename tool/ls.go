@@ -25,6 +25,7 @@ func NewLS() CoreTool {
 		Concurrent:  always,
 		Permissions: allowReadOnly,
 		Run:         runLS,
+		Effect:      EffectRetrySafe,
 	})
 }
 

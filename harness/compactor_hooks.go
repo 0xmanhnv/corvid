@@ -1,6 +1,43 @@
 package harness
 
-import "github.com/0xmanhnv/corvid/llm"
+import (
+	"context"
+
+	"github.com/0xmanhnv/corvid/llm"
+)
+
+// CompactionHookRunner is optionally implemented by a HookRunner that wants to
+// observe compaction. The loop fires the two only on a pass that actually
+// condensed history (a new summary boundary), never on the many passes that
+// no-op: PreCompact is shown the conversation as it stood and may return
+// context to carry forward into the compacted view; PostCompact is shown the
+// before- and after-images. A HookRunner without these methods sees no change.
+type CompactionHookRunner interface {
+	PreCompact(ctx context.Context, msgs []llm.Message) (additionalContext string)
+	PostCompact(ctx context.Context, before, after []llm.Message)
+}
+
+// fireCompactionHooks fires the compaction hooks when the pass that produced
+// after actually compacted (a boundary beyond the ones already recorded). It
+// returns after, with any PreCompact context appended so it rides into the next
+// request. before is the history as it stood before the pass. With no
+// CompactionHookRunner, or no new boundary, after is returned unchanged.
+func (l *loop) fireCompactionHooks(before, after []llm.Message) []llm.Message {
+	if countBoundaries(after) <= l.boundaryCount {
+		return after // the pass did not compact
+	}
+	ch, ok := l.in.Hooks.(CompactionHookRunner)
+	if !ok {
+		return after
+	}
+	if add := ch.PreCompact(l.ctx, before); add != "" {
+		m := llm.UserText(add)
+		after = append(after, m)
+		l.record(m, llm.Usage{})
+	}
+	ch.PostCompact(l.ctx, before, after)
+	return after
+}
 
 // RequestPrefixAware is optionally implemented by a Compactor that makes model
 // calls of its own (a summary) and wants them to share the run's prompt cache.

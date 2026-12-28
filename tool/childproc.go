@@ -25,10 +25,17 @@ import (
 // are always added on top. A session whose permission.Policy.ChildEnv is
 // "allowlist" gets the allowlist for its own tools' children whatever is
 // installed here (see ToolContext.ChildEnvAllowlist).
+//
+// The identity a child runs as is the call's own credential when it has one
+// (ToolContext.ChildCredential, SpawnSpec.Credential, PrepareChildAs), else
+// Credential below. A host that runs several agents at once can give each its
+// own uid that way, so one agent's processes cannot signal, trace or read the
+// files and environment of another's.
 type ChildProcess struct {
-	// Credential runs children as this uid/gid with no supplementary groups.
-	// Unix only (the parent needs CAP_SETUID/CAP_SETGID); on Windows a set
-	// Credential makes every spawn fail instead of running unconfined.
+	// Credential runs children as this uid/gid with the groups it lists (none
+	// by default). Unix only (the parent needs CAP_SETUID/CAP_SETGID); on
+	// Windows a set Credential makes every spawn fail instead of running
+	// unconfined.
 	Credential *Credential
 	// Allowlist starts children from the allowlist instead of the whole
 	// parent environment.
@@ -46,8 +53,12 @@ type ChildProcess struct {
 	Deny error
 }
 
-// Credential is a uid/gid pair for ChildProcess.
-type Credential struct{ UID, GID uint32 }
+// Credential is the identity a child runs as: a uid, a primary gid and the
+// supplementary groups (nil or empty: none, never the parent's).
+type Credential struct {
+	UID, GID uint32
+	Groups   []uint32
+}
 
 var childProc atomic.Pointer[ChildProcess]
 
@@ -118,30 +129,38 @@ func baseEnv(dir string, allowlist bool) []string {
 // and process-group flags already on cmd are kept. A caller that passes env
 // false must set cmd.Env itself: a nil cmd.Env inherits everything.
 func PrepareChild(cmd *exec.Cmd, extra []string, env bool) error {
-	return prepareChild(cmd, extra, env, false)
+	return prepareChild(cmd, extra, env, false, nil)
 }
 
-// prepareChild is PrepareChild; allowlist forces the environment allowlist.
-func prepareChild(cmd *exec.Cmd, extra []string, env, allowlist bool) error {
+// PrepareChildAs is PrepareChild for a child that runs as cred instead of the
+// installed Credential (nil: the installed one). Deny and the environment
+// rules apply as for every child. It is how a host starts its own programs
+// (outside the built-in tools) with the identity of the agent they belong to.
+func PrepareChildAs(cmd *exec.Cmd, extra []string, env bool, cred *Credential) error {
+	return prepareChild(cmd, extra, env, false, cred)
+}
+
+// prepareChild is PrepareChild; allowlist forces the environment allowlist,
+// and a non-nil cred replaces the installed Credential.
+func prepareChild(cmd *exec.Cmd, extra []string, env, allowlist bool, cred *Credential) error {
 	p := childProc.Load()
-	if p == nil {
-		if env {
-			cmd.Env = append(baseEnv(cmd.Dir, allowlist), extra...)
-		}
-		return nil
-	}
-	if p.Deny != nil {
+	if p != nil && p.Deny != nil {
 		return p.Deny
 	}
 	if env {
 		cmd.Env = append(baseEnv(cmd.Dir, allowlist), extra...)
 	}
-	if p.Credential != nil {
-		return setCredential(cmd, *p.Credential)
+	if cred == nil && p != nil {
+		cred = p.Credential
+	}
+	if cred != nil {
+		return setCredential(cmd, *cred)
 	}
 	return nil
 }
 
-// applyChild is PrepareChild for corvid's own shells, whose env is already built
-// by withEnvIn.
-func applyChild(cmd *exec.Cmd) error { return PrepareChild(cmd, nil, false) }
+// applyChild is PrepareChildAs for corvid's own shells, whose env is already
+// built by withEnvIn; cred is the call's own credential (nil: the installed one).
+func applyChild(cmd *exec.Cmd, cred *Credential) error {
+	return prepareChild(cmd, nil, false, false, cred)
+}

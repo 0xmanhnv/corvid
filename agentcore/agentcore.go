@@ -35,6 +35,15 @@ type Options struct {
 	SystemPrompt       []string
 	AppendSystemPrompt []string
 	DynamicBoundary    int
+	// Constraints are hard operator rules, set by the host/operator only. They
+	// are rendered verbatim as one labelled block in the cached system prefix of
+	// every request, ahead of the message history, and are never part of that
+	// history — so compaction can neither summarize nor elide them. This is the
+	// one channel for rules that must survive a context compaction word for word
+	// (an operator's "never do X"); the model sees it on every turn, and so does
+	// every subagent the session starts. Empty adds
+	// nothing and leaves the prompt bytes unchanged.
+	Constraints []string
 	// ModelSettings are the session's prompt-cache lifetime, thinking mode and
 	// reasoning effort (see llm.ModelSettings). Set them once: changing one
 	// mid-session invalidates the cached conversation.
@@ -182,7 +191,8 @@ type Options struct {
 	AskUser tool.AskUserFunc
 
 	// SystemReminderFunc, when set, is called before each Prompt and its return
-	// value is included in the <system-reminder> prepended to the conversation.
+	// value is included in the <system-reminder> the conversation carries. A text
+	// that changed is added again; the earlier one stays where it was.
 	// The SDK always injects today's date into the reminder regardless of whether
 	// this is set. Return "" to include only the date.
 	SystemReminderFunc func() string
@@ -197,6 +207,12 @@ type Options struct {
 	// MaxDuration bounds wall-clock run time, checked at the turn boundary (never
 	// mid-stream), so a run ends cleanly rather than being aborted in flight (0 = off).
 	MaxDuration time.Duration
+	// FinalOutput, when set, requires every Prompt's final answer to be a JSON
+	// document that satisfies a schema: an invalid answer is sent back for
+	// repair a bounded number of times, and the run then ends with
+	// harness.ReasonInvalidOutput. Nil = any final text completes the run.
+	// See FinalOutput and docs/guides/embedding.md.
+	FinalOutput *FinalOutput
 	// Settlement, when set with a Prompt, runs a bounded wrap-up phase when a budget
 	// (MaxTurns/MaxDuration) is hit — injecting the prompt and refusing calls to
 	// DisabledTools — so a budget-terminated run can write down what it has. See
@@ -242,6 +258,12 @@ type Options struct {
 	// those keys. Name one here to take it back.
 	BashEnv []string
 
+	// ChildCredential, when set, runs every process this session's tools
+	// start (Bash, background tasks, shell sessions, ripgrep) as this
+	// identity instead of the process-wide tool.ChildProcess.Credential. A host
+	// running several sessions at once gives each its own uid with it.
+	ChildCredential *tool.Credential
+
 	// Transcript, when non-nil, persists the conversation to an append-only
 	// JSONL log so the session can be resumed (see Session.Resume). Subagents
 	// write their own sidechain files under the same store.
@@ -274,6 +296,20 @@ type Options struct {
 
 	// Deps optionally overrides side-effect boundaries (testing/advanced use).
 	Deps harness.QueryDeps
+}
+
+// FinalOutput is the shape a session's final answers must have.
+type FinalOutput struct {
+	// Schema is the JSON Schema of the answer. It must be a JSON object;
+	// anything else makes the session unusable (Session.Err). The checked
+	// keywords are those of tool inputs: type, required, properties, items and
+	// enum. The schema is not shown to the model: say in the prompt what to
+	// answer.
+	Schema json.RawMessage
+	// MaxRepairs is how many times an invalid answer is sent back to the model
+	// with what is wrong, per Prompt: 0 means harness.DefaultOutputRepairs (1),
+	// a negative value means none.
+	MaxRepairs int
 }
 
 // PlanOptions configures plan mode.
@@ -314,8 +350,13 @@ type Session struct {
 	sessionID string
 	store     *transcript.Store
 	writer    *transcript.Writer
+	ledger    *transcript.Ledger // keyed tool-effect ledger (nil when persistence is off)
 	tasks     *tool.Manager
-	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
+	steer     *harness.SteerQueue // host steering channel; drained by the running loop
+	unlock    *tool.UnlockSet     // deferred-tool call gate (nil when no deferred tools)
+
+	finalOutput *harness.FinalOutput // Options.FinalOutput with its schema decoded
+	err         error                // why the session cannot run (Err); nil when it can
 }
 
 // EmbeddedMaxTurns is the turn limit of an Embedded session that sets none.
@@ -336,7 +377,8 @@ func embeddedMode(base permission.Mode, f func() permission.Mode) func() permiss
 	}
 }
 
-// NewSession builds a Session, applying defaults.
+// NewSession builds a Session, applying defaults. A configuration it cannot run
+// with is reported by Session.Err (and OnWarn) rather than by a panic.
 func NewSession(opts Options) *Session {
 	tools := opts.Tools
 	if tools == nil && !opts.Embedded {
@@ -363,9 +405,15 @@ func NewSession(opts Options) *Session {
 			embeddedWarnings = append(embeddedWarnings, "Embedded: plan TargetMode bypassPermissions runs as dontAsk")
 		}
 	}
-	s := &Session{opts: opts}
+	s := &Session{opts: opts, steer: harness.NewSteerQueue()}
 	for _, w := range embeddedWarnings {
 		s.warn(w)
+	}
+	if opts.FinalOutput != nil {
+		s.finalOutput, s.err = compileFinalOutput(opts.FinalOutput)
+		if s.err != nil {
+			s.warn(s.err.Error())
+		}
 	}
 	for _, w := range opts.Policy.Loosened() {
 		s.warn(w)
@@ -447,9 +495,30 @@ func NewSession(opts Options) *Session {
 	if opts.Transcript != nil {
 		s.store = opts.Transcript
 		s.writer = s.store.NewWriter(s.sessionID, "")
+		s.ledger = s.store.NewLedger(s.sessionID)
 	}
 	return s
 }
+
+// compileFinalOutput decodes the schema of a FinalOutput. Each session gets its
+// own copy, so sessions built from the same Options share nothing mutable.
+func compileFinalOutput(fo *FinalOutput) (*harness.FinalOutput, error) {
+	var schema map[string]any
+	if err := json.Unmarshal(fo.Schema, &schema); err != nil || schema == nil {
+		msg := "agentcore: FinalOutput.Schema must be a JSON object"
+		if err != nil {
+			return nil, llm.WrapError(llm.CodeInvalidConfig, msg, err)
+		}
+		return nil, llm.NewError(llm.CodeInvalidConfig, msg)
+	}
+	return &harness.FinalOutput{Schema: schema, MaxRepairs: fo.MaxRepairs}, nil
+}
+
+// Err reports a configuration the session cannot run with, such as a
+// FinalOutput.Schema that is not a JSON object (llm.CodeInvalidConfig). A
+// session with an error refuses every Prompt with it before any model call;
+// nil means the session can run.
+func (s *Session) Err() error { return s.err }
 
 // Close releases session resources, killing any background tasks and removing
 // their temporary output directory. Safe to call multiple times. Hosts running a
@@ -486,6 +555,25 @@ func (s *Session) SessionID() string { return s.sessionID }
 // tools). Hosts Add() to it to unlock skill-gated tools at runtime.
 func (s *Session) UnlockSet() *tool.UnlockSet { return s.unlock }
 
+// Enqueue injects a host/operator follow-up into the running Prompt: the loop
+// drains it at its next step boundary and the model sees it next turn. A
+// non-empty dedupeKey collapses repeats — the same steer enqueued twice is
+// delivered once. Safe to call from another goroutine while Prompt runs; a steer
+// enqueued between Prompts rides along at the start of the next one. Returns true
+// when accepted.
+func (s *Session) Enqueue(text, dedupeKey string) bool { return s.steer.Enqueue(text, dedupeKey) }
+
+// FollowUp is like Enqueue but holds the message until the agent would otherwise
+// stop (it ended a turn with no tool calls), nudging it to keep going rather than
+// cutting into a step. Same dedupe rule as Enqueue.
+func (s *Session) FollowUp(text, dedupeKey string) bool { return s.steer.FollowUp(text, dedupeKey) }
+
+// StopAfter asks the running Prompt to end cleanly once the current model call /
+// tool step finishes: it returns normally with the partial result
+// (harness.ReasonStopAfter), not an error or a hard context cancel. A no-op when
+// no Prompt is running; the request is consumed by the run it stops.
+func (s *Session) StopAfter() { s.steer.StopAfter() }
+
 // Resume reloads a prior conversation from the transcript store, rebuilding the
 // message history and cumulative usage so the next Prompt continues it. Requires
 // Options.Transcript to be set. Subsequent messages append to the same file.
@@ -513,25 +601,35 @@ func (s *Session) Resume(sessionID string) error {
 	s.lastUsage = llm.Usage{}
 	s.sessionID = sessionID
 	s.writer = s.store.ResumeWriter(sessionID, transcript.LastUUID(recs))
+	s.ledger = s.store.NewLedger(sessionID)
 	s.answerInterruptedTail()
 	return nil
 }
 
-// interruptedCallText answers a tool call whose result was never recorded.
-const interruptedCallText = "Interrupted: the session stopped before a result for this call was recorded. " +
-	"The call MAY have executed. Check the current state before repeating it."
+// Resume wording for an unfinished tool call, chosen by the tool's effect class.
+const (
+	// interruptedCallText is the default (and retry_safe) answer: the call may
+	// have run, so check before repeating it. Unchanged from before the ledger.
+	interruptedCallText = "Interrupted: the session stopped before a result for this call was recorded. " +
+		"The call MAY have executed. Check the current state before repeating it."
+	// startedCallText answers a keyed call the ledger saw start but not finish:
+	// it is already started, so verify rather than blindly retry.
+	startedCallText = "Interrupted: this keyed side-effecting call had already started when the session stopped, " +
+		"but its result was never recorded. Treat it as already started — verify the current state before repeating it, do not blindly retry."
+	// verifyCallText answers a verify-class call: it cannot be keyed, so its
+	// effect must be checked before any repeat.
+	verifyCallText = "Interrupted: this side-effecting call needs verification. The session stopped before its result was recorded; " +
+		"check whether it took effect before deciding whether to repeat it."
+	// askCallText answers an ask-class call: never repeat it automatically.
+	askCallText = "Interrupted: this call must not be repeated automatically. The session stopped before its result was recorded; " +
+		"confirm before running it again."
+)
 
-// interruptedResults looks at the end of msgs for a tool exchange that did not
-// finish — an assistant turn whose tool calls are not all answered, with any
-// partial results after it — and returns the user message that answers the
-// open calls. ok is false when the conversation ends cleanly.
-//
-// The calls are answered, not dropped: a tool whose result is missing may
-// still have run, and a model that no longer sees the call would simply issue
-// it again. The result tells it to check first. Appending the message also
-// restores the pairing providers require (every tool call answered before the
-// next turn).
-func interruptedResults(msgs []llm.Message) (m llm.Message, ok bool) {
+// openToolCalls returns the tool-use blocks at the end of msgs whose results
+// were never recorded — an assistant turn whose tool calls are not all
+// answered, with any partial results after it. It returns nil when the
+// conversation ends cleanly.
+func openToolCalls(msgs []llm.Message) []llm.ContentBlock {
 	answered := map[string]bool{}
 	i := len(msgs) - 1
 	for ; i >= 0 && msgs[i].Role == llm.RoleUser && hasToolResults(msgs[i]); i-- {
@@ -542,31 +640,149 @@ func interruptedResults(msgs []llm.Message) (m llm.Message, ok bool) {
 		}
 	}
 	if i < 0 || msgs[i].Role != llm.RoleAssistant {
+		return nil
+	}
+	var open []llm.ContentBlock
+	for _, u := range msgs[i].ToolUses() {
+		if !answered[u.ID] {
+			open = append(open, u)
+		}
+	}
+	return open
+}
+
+// interruptedResults answers the open tool calls at the end of msgs with the
+// default "may have executed, check first" result, and reports ok=false when
+// the conversation ends cleanly.
+//
+// The calls are answered, not dropped: a tool whose result is missing may still
+// have run, and a model that no longer sees the call would simply issue it
+// again. The result tells it to check first. Appending the message also
+// restores the pairing providers require (every tool call answered before the
+// next turn). This is the ledger-free path; answerInterruptedTail consults the
+// effect ledger to word keyed and verify calls more precisely.
+func interruptedResults(msgs []llm.Message) (m llm.Message, ok bool) {
+	open := openToolCalls(msgs)
+	if len(open) == 0 {
 		return m, false
 	}
 	m.Role = llm.RoleUser
-	for _, u := range msgs[i].ToolUses() {
-		if answered[u.ID] {
-			continue
-		}
-		r := llm.ToolResultText(u.ID, interruptedCallText, true)
-		r.ToolError = &llm.ToolError{Name: u.Name, Code: tool.CodeInterrupted}
-		m.Content = append(m.Content, r)
+	for _, u := range open {
+		m.Content = append(m.Content, interruptedResult(u, interruptedCallText))
 	}
-	return m, len(m.Content) > 0
+	return m, true
+}
+
+// interruptedResult builds the default interrupted (error) result for an open
+// call, carrying the interrupted code and the given text.
+func interruptedResult(u llm.ContentBlock, text string) llm.ContentBlock {
+	r := llm.ToolResultText(u.ID, text, true)
+	r.ToolError = &llm.ToolError{Name: u.Name, Code: tool.CodeInterrupted}
+	return r
 }
 
 // answerInterruptedTail closes an unfinished tool exchange at the end of the
-// session's conversation (interruptedResults), in memory and in the transcript.
+// session's conversation, in memory and in the transcript. Each open call is
+// answered by its tool's effect class: a keyed call the ledger recorded as
+// finished gets its recorded result back (not re-run); a keyed call that only
+// started, or a verify/ask call, gets a worded result telling the model to
+// verify rather than blindly retry; everything else keeps the default
+// "may have executed, check first" answer.
 func (s *Session) answerInterruptedTail() {
-	m, ok := interruptedResults(s.messages)
-	if !ok {
+	open := openToolCalls(s.messages)
+	if len(open) == 0 {
 		return
+	}
+	// Load the ledger once, only when there is an open call that could use it.
+	var effects map[string]transcript.EffectRecord
+	if s.store != nil {
+		effects, _ = s.store.LoadEffects(s.sessionID)
+	}
+	m := llm.Message{Role: llm.RoleUser}
+	for _, u := range open {
+		m.Content = append(m.Content, s.answerInterruptedCall(u, effects))
 	}
 	s.messages = append(s.messages, m)
 	if s.writer != nil {
 		s.writer.RecordMessage(m, llm.Usage{})
 	}
+}
+
+// answerInterruptedCall builds the tool_result for a single open call from its
+// tool's effect class and the effect ledger.
+func (s *Session) answerInterruptedCall(u llm.ContentBlock, effects map[string]transcript.EffectRecord) llm.ContentBlock {
+	switch s.effectClass(u.Name) {
+	case tool.EffectKeyed:
+		rec, ok := s.effectOf(u, effects)
+		switch {
+		case ok && rec.Status == transcript.EffectFinished:
+			// Finished: return the recorded result, so the call is not re-run.
+			return recordedResult(u, rec)
+		case ok: // started, not finished
+			return interruptedResult(u, startedCallText)
+		default: // no ledger record: no proof it ran — fall back to the default.
+			return interruptedResult(u, interruptedCallText)
+		}
+	case tool.EffectVerify:
+		return interruptedResult(u, verifyCallText)
+	case tool.EffectAsk:
+		return interruptedResult(u, askCallText)
+	default: // retry_safe, undeclared, or unknown tool: today's behaviour.
+		return interruptedResult(u, interruptedCallText)
+	}
+}
+
+// effectOf finds the ledger record of an open call. The ledger keys a call by
+// the input it was dispatched with; the transcript holds what the model wrote.
+// So the input is repaired here as it was there. A permission callback or a
+// hook may have changed it further: then only the call's id is left to go by.
+// Some endpoints use an id twice, so a record found that way proves a start and
+// never a finish.
+func (s *Session) effectOf(u llm.ContentBlock, effects map[string]transcript.EffectRecord) (transcript.EffectRecord, bool) {
+	if rec, ok := effects[tool.OperationKey(u.ID, u.Name, u.Input)]; ok {
+		return rec, true
+	}
+	if t, ok := s.registry.Get(u.Name); ok {
+		if in, _, err := tool.RepairFor(t, u.Input); err == nil {
+			if rec, ok := effects[tool.OperationKey(u.ID, u.Name, in)]; ok {
+				return rec, true
+			}
+		}
+	}
+	for _, rec := range effects {
+		if u.ID != "" && rec.ToolUseID == u.ID && rec.Tool == u.Name {
+			rec.Status = transcript.EffectStarted
+			return rec, true
+		}
+	}
+	return transcript.EffectRecord{}, false
+}
+
+// effectClass returns the effect class of the named tool in this session's
+// registry, or the empty class when the registry or the tool is absent.
+func (s *Session) effectClass(name string) tool.EffectClass {
+	if s.registry == nil {
+		return ""
+	}
+	t, ok := s.registry.Get(name)
+	if !ok {
+		return ""
+	}
+	return tool.EffectClassOf(t)
+}
+
+// recordedResult rebuilds the tool_result the ledger stored for a finished
+// keyed call, so a resume returns it verbatim instead of re-running the tool.
+func recordedResult(u llm.ContentBlock, rec transcript.EffectRecord) llm.ContentBlock {
+	content := rec.Content
+	if len(content) == 0 {
+		content = []llm.ContentBlock{llm.TextBlock("(no output)")}
+	}
+	b := llm.ContentBlock{Type: llm.BlockToolResult, ToolUseID: u.ID, Content: content, IsError: rec.IsError}
+	if rec.IsError && rec.Code != "" {
+		b.ToolError = &llm.ToolError{Name: u.Name, Code: rec.Code}
+	}
+	return b
 }
 
 func hasToolResults(m llm.Message) bool {
@@ -610,6 +826,16 @@ func (s *Session) system() (segments []string, boundary int) {
 	out := append([]string(nil), s.opts.SystemPrompt...)
 	out = append(out, s.opts.AppendSystemPrompt...)
 	boundary = s.opts.DynamicBoundary
+	// Operator constraints ride at the front of the system prompt so they land
+	// in the static, cached prefix whatever boundary the host set: prepending
+	// one segment means a host split shifts right by one. They are system text,
+	// never a message, so compaction never touches them.
+	if block := renderConstraints(s.opts.Constraints); block != "" {
+		out = append([]string{block}, out...)
+		if boundary > 0 {
+			boundary++
+		}
+	}
 	if s.opts.Memory != nil && s.opts.Memory.Store != nil && s.opts.Memory.IncludeIndexInPrompt {
 		if boundary <= 0 {
 			boundary = len(out)
@@ -617,6 +843,35 @@ func (s *Session) system() (segments []string, boundary int) {
 		out = append(out, s.opts.Memory.Store.SystemSegment())
 	}
 	return out, boundary
+}
+
+// constraintsPreamble labels the operator-constraints block and states that it
+// is binding and survives compaction. The model reads it on every turn.
+const constraintsPreamble = "The operator set the following constraints. They are binding, take precedence over any other instruction, and are never summarized, shortened, or dropped. Follow them exactly."
+
+// renderConstraints builds the labelled operator-constraints block, one bullet
+// per non-empty rule. No rules (nil, or all blank) returns "" and adds nothing.
+func renderConstraints(rules []string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range rules {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if n == 0 {
+			b.WriteString("<operator-constraints>\n")
+			b.WriteString(constraintsPreamble)
+		}
+		b.WriteString("\n- ")
+		b.WriteString(r)
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	b.WriteString("\n</operator-constraints>")
+	return b.String()
 }
 
 // hookFirer is the optional host-fired subset of the hook system.
@@ -627,8 +882,13 @@ type hookFirer interface {
 
 // Prompt appends a user message and streams the agent loop to completion. The
 // final event is KindResult; Session state is updated when the consumer reaches
-// it (FR-07.3).
+// it (FR-07.3). A session with a configuration error (Err) yields only that
+// error, before any model call, and leaves its state as it was.
 func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Event, error] {
+	if s.err != nil {
+		err := s.err
+		return func(yield func(harness.Event, error) bool) { yield(harness.Event{}, err) }
+	}
 	// Auto-inject memories relevant to this prompt (Phase 4).
 	if s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Store != nil {
 		max := s.opts.Memory.MaxInject
@@ -667,15 +927,22 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			}
 		}
 	}
+	var reminderExtra string
+	if s.opts.SystemReminderFunc != nil {
+		reminderExtra = s.opts.SystemReminderFunc()
+	}
+	reminder := buildSystemReminder(reminderExtra)
 	userMsg := llm.UserText(input)
+	// The reminder goes with the prompt, not in a message of its own: some
+	// endpoints refuse two user messages in a row. The loop adds it again only if
+	// a compaction drops it.
+	if !harness.HoldsReminder(llm.MessagesForAPI(s.messages), reminder) {
+		userMsg.Content = append(userMsg.Content, llm.TextBlock(reminder))
+	}
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
 		ctx = transcript.WithSessionID(ctx, s.sessionID)
-	}
-	var reminderExtra string
-	if s.opts.SystemReminderFunc != nil {
-		reminderExtra = s.opts.SystemReminderFunc()
 	}
 	system, boundary := s.system()
 	in := harness.QueryInput{
@@ -683,8 +950,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		System:             system,
 		DynamicBoundary:    boundary,
 		ModelSettings:      s.opts.ModelSettings,
+		Constraints:        renderConstraints(s.opts.Constraints),
 		Messages:           s.messages,
-		SystemReminder:     buildSystemReminder(reminderExtra),
+		SystemReminder:     reminder,
 		WorkingFrame:       s.opts.WorkingFrame,
 		Tracer:             s.opts.Tracer,
 		Tools:              s.registry,
@@ -704,7 +972,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		SpillStore:         s.opts.SpillStore,
 		TaskOutputTailOnly: s.opts.TaskOutputTailOnly,
 		Tasks:              s.tasks,
+		Steer:              s.steer,
 		BashEnv:            s.opts.BashEnv,
+		ChildCredential:    s.opts.ChildCredential,
 		PermissionMode:     s.opts.PermissionMode,
 		Policy:             s.opts.Policy,
 		Allowed:            s.opts.AllowedTools,
@@ -717,9 +987,13 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		TokenBudget:        s.opts.TokenBudget,
 		EscalateMaxTokens:  s.opts.EscalateMaxTokens,
 		NonStreaming:       s.opts.NonStreaming,
+		FinalOutput:        s.finalOutput,
 	}
 	if s.writer != nil {
 		in.Recorder = s.writer
+	}
+	if s.ledger != nil {
+		in.Ledger = s.ledger
 	}
 	if s.planCtrl != nil {
 		in.PermissionModeFunc = s.planCtrl.Mode

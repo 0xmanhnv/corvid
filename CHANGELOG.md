@@ -4,7 +4,104 @@ Notable changes to Corvid, newest first. Releases are tagged `vX.Y.Z` from `v0.5
 on (earlier ones were `v0.4.4-p.N`); the
 entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
-## Unreleased
+## v0.6.0 (2026-12-28)
+
+### Security
+
+- **web_search keys stay on their own host.** The search backends carry an API key in a
+  header (Brave's `X-Subscription-Token`, DeepSeek's `x-api-key`) or in the request body
+  (Tavily). Go's default redirect policy drops only `Authorization` and `Cookie` on a
+  redirect to another host and resends the body on 307 and 308, so a backend that
+  redirected elsewhere handed the key on. The search client now drops every header but
+  a few harmless ones on a redirect to another host, refuses a redirect that resends the
+  body, and never follows https to plain http. Redirects on the same host are followed
+  as before. WebFetch, which carries no key, is unchanged.
+
+### Added
+
+- **Finished side effects are not repeated after a resume.** A tool declares an effect class
+  (`tool.Spec.Effect`: `EffectRetrySafe`, `EffectKeyed`, `EffectVerify`, `EffectAsk`). For a
+  keyed tool the harness records each call's start and finish in a ledger beside the
+  transcript. `Session.Resume` then answers an interrupted call that had finished with its
+  recorded result, and one that had only started with a request to verify. Two calls with
+  the same input are two operations. A tool that
+  declares nothing behaves as before.
+- **Steering a run while it works.** `Session.Enqueue` adds a message at the next safe point,
+  `Session.FollowUp` holds one until the run would stop, and `Session.StopAfter` ends the run
+  after the current step (`harness.ReasonStopAfter`), keeping what it has. A key drops
+  duplicates. The loop-level type is `harness.SteerQueue`.
+- **Operator constraints.** `agentcore.Options.Constraints` are rules sent in the system
+  prompt of every request, so compaction can neither shorten nor drop them. Subagents get
+  them too, ahead of their own prompt.
+- **Compaction hooks.** `PreCompact` can add context that must survive a compaction and
+  `PostCompact` sees the conversation before and after it.
+- **Images and documents.** `llm.ImageBlock` and `llm.DocumentBlock` carry them to models that
+  can read them; `llm.SupportsVision` says which wire formats do. MCP tool results keep
+  their images and PDFs.
+- **`corvidtest`**, a scripted model for testing an agent offline: the turns it answers with,
+  the requests it received, and a failure at a chosen call.
+- **OpenTelemetry**, as a module of its own (`github.com/0xmanhnv/corvid/otel`), so the core
+  gains no dependency: `otel.New` turns the loop's model and tool spans into OpenTelemetry
+  spans with the GenAI attribute names. It carries no message content.
+- **Calls that are nearly right are read by the schema.** The input check now also accepts a
+  parameter written another way (`taskId` or `task-id` for `task_id`, a singular, one letter
+  off), an enum value in another case, an empty string for a field that has no empty value,
+  and one value where a list is declared, when there is only one way to read it.
+  `Spec.InputRules` adds a tool's own renamed parameters and enum synonyms, and a hook for
+  values only the host can read. `tool.CoerceInput` makes the same repairs.
+- **One child identity per session.** `agentcore.Options.ChildCredential`
+  (`harness.QueryInput.ChildCredential`) runs every process a session's tools start
+  (Bash, background tasks, Monitor, shell sessions, ripgrep) as its own uid/gid instead
+  of the process-wide `tool.ChildProcess.Credential`; subagents inherit it. A host
+  running several sessions at once can give each its own uid, so one session's
+  processes cannot signal another's or read its `/proc/<pid>/environ`, working
+  directory or files. `tool.Credential.Groups` sets the child's supplementary groups
+  (none by default, as before), `ToolContext.ChildCredential` carries the identity to
+  tools, and `tool.PrepareChildAs` applies it to processes a host starts itself. `Deny`
+  and the environment rules apply unchanged. See the
+  [permissions guide](docs/guides/permissions.md#one-identity-per-session).
+- **A schema-checked final answer.** `agentcore.Options.FinalOutput` (`Schema`, a JSON
+  Schema, and `MaxRepairs`) makes the final answer of every `Prompt` a JSON document
+  checked against the schema, with the keywords tool inputs use (`type`, `required`,
+  `properties`, `items`, `enum`). An invalid answer is sent back as the next user turn
+  with where it is wrong and the rule it breaks, never its content, up to `MaxRepairs`
+  times (0 means 1, negative means none); the run then ends with
+  `harness.ReasonInvalidOutput` and a `Terminal.Err` carrying `tool.CodeInvalidOutput`
+  and a `*harness.OutputError`. A valid document is in the new `Terminal.Output`. A
+  schema that is not a JSON object makes the session refuse every `Prompt`
+  (`Session.Err`, `llm.CodeInvalidConfig`). Off by default; works with `Embedded`;
+  streaming is unchanged. The loop-level setting is `harness.QueryInput.FinalOutput`,
+  and `tool.SchemaError` gives a validation failure's path, keyword and expected value
+  without the value. See the
+  [embedding guide](docs/guides/embedding.md#a-structured-final-answer).
+
+### Changed
+
+- **The date reminder is part of the conversation.** It is sent once with the prompt, and
+  again only when its text changes or a compaction drops it. Before, it moved with the
+  latest message, so an earlier message changed at every step and newer Claude models lost
+  the thinking that followed. `Session.Messages` and the transcript now hold it.
+- **Go 1.27.5 and golang.org/x/net v0.64.0** (GO-2026-7038, GO-2026-7049, GO-2026-7051,
+  GO-2026-7052). Building corvid needs Go 1.27.
+- **Subagents asked for in one turn run at the same time**, four at most by default. Results
+  still come back in the order of the calls.
+- **OpenAI Responses keeps a model's reasoning between turns** and sends a stable
+  `prompt_cache_key`, for better answers and more cache hits. `llm.Config.PromptCacheKey`
+  sets the key; `DisableResponsesReasoning` is for an endpoint that rejects the request.
+- **Edit and MultiEdit** replace a file in one step, so a crash cannot leave half of it; when
+  the text to replace is not found they show the nearest match, and Edit shows the change
+  it made.
+
+### Fixed
+
+- A session that replays thinking recovers when the API rejects a thinking block because the
+  conversation before it changed: the request is sent once more without the old thinking.
+  On `api.anthropic.com` the API is asked to drop such a block itself
+  (`llm.Config.ThinkingPrefixOptOut`).
+- Images and documents count towards the context size. They counted as nothing, so a
+  conversation full of them could overflow before it was compacted.
+- MCP: tools past the first page of `tools/list` are found, and a request from the server is
+  no longer taken for the answer to one of ours.
 
 ## v0.5.0 (2026-11-12)
 

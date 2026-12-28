@@ -83,6 +83,19 @@ func (c Config) thinkingField(req CompletionRequest) string {
 	}
 }
 
+// thinkingEnabled reports whether reasoning is on for req, i.e. whether thinking
+// content blocks in the history are replayed to the model. A per-request
+// override (req.Thinking) wins over Config.ThinkingType, and only "disabled"
+// turns it off. This is the replay switch, not what goes on the wire: the
+// request's thinking field is decided by thinkingField.
+func (c Config) thinkingEnabled(req CompletionRequest) bool {
+	enabled := c.ThinkingType != ""
+	if req.Thinking != "" {
+		enabled = req.Thinking != "disabled"
+	}
+	return enabled
+}
+
 // cacheTTLs resolves the lifetimes of the stable and the conversation
 // breakpoints of req: "" (provider default), "5m" or "1h". Unknown values are
 // dropped. One hour on the conversation forces one hour on the stable prefix,

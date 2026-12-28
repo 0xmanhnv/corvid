@@ -142,7 +142,7 @@ func TestToResponsesInput(t *testing.T) {
 		}},
 		{Role: RoleUser, Content: []ContentBlock{ToolResultText("c1", "file.txt", false)}},
 	}
-	in := toResponsesInput(msgs)
+	in := toResponsesInput(msgs, true)
 	// user message, assistant text message, function_call, function_call_output.
 	if len(in) != 4 {
 		t.Fatalf("items=%d: %+v", len(in), in)

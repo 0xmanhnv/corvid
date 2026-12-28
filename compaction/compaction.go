@@ -443,9 +443,15 @@ func EstimateTokens(msgs []llm.Message) int {
 	return chars / 4
 }
 
-// blockChars is the per-block character footprint. A Corvid ContentBlock has no
-// image/document type; if one is added, its fixed 2000-token cost (claude-code
-// IMAGE_MAX_TOKEN_SIZE) would be added here.
+// Images and documents are sent as base64, whose length says little about the
+// tokens they cost. An image counts as mediaChars; a document as that at least,
+// and more as it grows, since its pages are what is paid for.
+const (
+	mediaChars          = 2000 * 4
+	documentBytesPerTok = 32
+)
+
+// blockChars is the per-block character footprint.
 func blockChars(b llm.ContentBlock) int {
 	switch b.Type {
 	case llm.BlockText:
@@ -456,6 +462,14 @@ func blockChars(b llm.ContentBlock) int {
 		return len(b.Data)
 	case llm.BlockToolUse:
 		return len(b.Name) + len(b.Input)
+	case llm.BlockImage:
+		return mediaChars
+	case llm.BlockDocument:
+		n := mediaChars
+		if b.Source != nil {
+			n = max(n, len(b.Source.Data)/documentBytesPerTok*4)
+		}
+		return n
 	case llm.BlockToolResult:
 		n := 0
 		for _, cb := range b.Content {

@@ -68,6 +68,12 @@ type ToolContext struct {
 	// allowlist whatever the installed ChildProcess settings. The loop sets
 	// it from permission.Policy.ChildEnv.
 	ChildEnvAllowlist bool
+	// ChildCredential, when set, is the identity the processes this call
+	// starts (Bash, background tasks, Monitor, shell sessions, ripgrep) run
+	// as, in place of the installed ChildProcess.Credential. The installed
+	// Deny and environment rules still apply. The loop sets it from
+	// QueryInput.ChildCredential.
+	ChildCredential *Credential
 }
 
 func (tc *ToolContext) progress(msg string) {
@@ -176,11 +182,21 @@ type Spec struct {
 	// answers every shape with a Result rather than an error.
 	RawInput bool
 
+	// InputRules are this tool's own input repairs, on top of the ones every
+	// call gets (see RepairInput): renamed parameters, enum synonyms.
+	InputRules InputRules
+
 	// Output, when set, declares the typed value Run returns in Result.Data
 	// (see DeclareOutput). Call validates and freezes that value and renders
 	// the model-facing Content from it. Optional: tools that build Content
 	// themselves leave it nil and work exactly as before.
 	Output *Output
+
+	// Effect declares how an interrupted call to this tool is handled on resume
+	// (see EffectClass). The zero value (empty) keeps today's behaviour: the
+	// call is answered as "may have executed, check first". Only EffectKeyed
+	// enlists the effect ledger.
+	Effect EffectClass
 }
 
 // Build constructs a CoreTool from a Spec, applying fail-closed defaults.
@@ -199,6 +215,12 @@ func (t *builtTool) InputSchema() map[string]any { return t.spec.Schema }
 // would break every host implementing it. The harness asks for it with an
 // optional type assertion, the same way it discovers ContextView.
 func (t *builtTool) AcceptsRawInput() bool { return t.spec.RawInput }
+
+// EffectClass reports the tool's declared effect class (see effectClassed).
+func (t *builtTool) EffectClass() EffectClass { return t.spec.Effect }
+
+// InputRules returns the tool's own input repairs (see InputRuler).
+func (t *builtTool) InputRules() InputRules { return t.spec.InputRules }
 
 func (t *builtTool) IsReadOnly(in json.RawMessage) bool {
 	if t.spec.ReadOnly == nil {

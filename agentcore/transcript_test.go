@@ -103,6 +103,10 @@ func TestTranscriptPersistAndResume(t *testing.T) {
 	if len(recs2) != 4 {
 		t.Fatalf("records after continue=%d, want 4", len(recs2))
 	}
+	// The day has not changed, so the reminder of the first prompt still stands.
+	if a, b := len(recs2[0].Message.Content), len(recs2[2].Message.Content); a != 2 || b != 1 {
+		t.Fatalf("the prompts have %d and %d blocks, want the date with the first only", a, b)
+	}
 	if recs2[2].ParentUUID != recs2[1].UUID {
 		t.Fatal("continued chain broken across resume")
 	}

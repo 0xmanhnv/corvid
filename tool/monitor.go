@@ -50,6 +50,7 @@ func runMonitor(_ context.Context, input json.RawMessage, tc *ToolContext) (Resu
 		WorkingDir:  tc.WorkingDir,
 
 		EnvAllowlist: tc.ChildEnvAllowlist,
+		Credential:   tc.ChildCredential,
 	})
 	if err != nil {
 		return Errorf("Error: failed to start monitor: " + err.Error()), nil

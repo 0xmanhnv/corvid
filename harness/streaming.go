@@ -62,7 +62,12 @@ func (e *streamExec) add(block llm.ContentBlock) {
 	e.mu.Lock()
 	safe := false
 	if t, ok := e.l.in.Tools.Get(block.Name); ok {
-		safe = t.IsConcurrencySafe(block.Input)
+		// The tool judges the input it will get, not the one the model typed.
+		in := block.Input
+		if !acceptsRawInput(t) {
+			in, _, _ = tool.RepairFor(t, in)
+		}
+		safe = t.IsConcurrencySafe(in)
 	}
 	e.tools = append(e.tools, &tracked{block: block, safe: safe})
 	e.mu.Unlock()

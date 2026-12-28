@@ -217,10 +217,11 @@ func NewShellOpen() CoreTool {
 		workDir := ""
 		var env []string
 		allowlist := false
+		var cred *Credential
 		if tc != nil {
-			workDir, env, allowlist = tc.WorkingDir, tc.Env, tc.ChildEnvAllowlist
+			workDir, env, allowlist, cred = tc.WorkingDir, tc.Env, tc.ChildEnvAllowlist, tc.ChildCredential
 		}
-		s, err := m.openSession(a.Command, workDir, env, allowlist, a.Rows, a.Cols, mode, pr)
+		s, err := m.openSession(a.Command, workDir, env, allowlist, cred, a.Rows, a.Cols, mode, pr)
 		if err != nil {
 			return Errorf("could not open session: " + err.Error()), nil
 		}

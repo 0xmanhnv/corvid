@@ -25,21 +25,27 @@ type QueryInput struct {
 	// cache lifetime, thinking mode and reasoning effort. They are per session;
 	// changing one between two runs of a conversation invalidates its cache.
 	ModelSettings llm.ModelSettings
-	Messages      []llm.Message // conversation including the latest user turn
-	// SystemReminder, when non-empty, is appended as a text block to the last
-	// user message of every model request, like WorkingFrame (and before it).
-	// It is not stored in conversation history — the host builds it fresh per
-	// Prompt call so it never accumulates across turns. It sits at the end, and
-	// not in front of the conversation, because a prompt cache matches the
-	// request from its first byte: a reminder that changed (a new date) ahead
-	// of the first message would make every request pay for the whole history.
+	// Constraints is the operator-constraints segment that System already
+	// carries. The loop only hands it to the agents the run's tools start
+	// (ParentRun), so that a rule holds for them too.
+	Constraints string
+	Messages    []llm.Message // conversation including the latest user turn
+	// SystemReminder, when non-empty, is kept in the model's view: the loop adds
+	// it to the conversation, as a user message, before a request whose view does
+	// not hold that exact text (the first one, after a compaction, or when the
+	// host's text changed), and leaves it where it is. A reminder that moved with
+	// the latest message would change an earlier message at every step, and newer
+	// Claude models refuse the thinking that came after a changed message.
 	SystemReminder string
 	// WorkingFrame, when non-nil, is called before every model call; a non-empty
 	// result is appended as a text block to the last user message of that
 	// request only. It never enters the conversation history, so no compaction
 	// strategy can drop it and it is always current (the host rebuilds it from
 	// its own state: goal, scope, open work, what was already tried). Placing it
-	// at the end keeps the cached prompt prefix intact.
+	// at the end keeps the cached prompt prefix intact. The price: on Claude models
+	// that check it, thinking from earlier steps is lost, since the message that
+	// held the last frame has changed. State that seldom changes is better sent
+	// once, with SystemReminder or Steer.
 	WorkingFrame func(ctx context.Context) string
 	// Tracer, when non-nil, receives a span for every model call and tool call.
 	Tracer Tracer
@@ -108,6 +114,14 @@ type QueryInput struct {
 	// tool turns so the model learns when background work finishes.
 	Tasks *tool.Manager
 
+	// Steer, when non-nil, is the host's steering channel into the running loop:
+	// an operator/host follow-up enqueued mid-flight (SteerQueue.Enqueue /
+	// FollowUp) is drained at the same safe point as task notifications and
+	// appended as a user message the model sees next turn; SteerQueue.StopAfter
+	// ends the run cleanly after the current step (ReasonStopAfter). A nil queue,
+	// or one never used, leaves the loop behaving exactly as without it.
+	Steer *SteerQueue
+
 	// Todos, when non-nil, enables todo system-reminders: when the model hasn't
 	// used TodoWrite for TodoReminderTurnsSinceWrite turns (and it's been at least
 	// TodoReminderTurnsBetweenReminder turns since the last reminder), the current
@@ -123,6 +137,10 @@ type QueryInput struct {
 	// non-interactive defaults (PAGER/GIT_PAGER/SYSTEMD_PAGER/DEBIAN_FRONTEND);
 	// see tool.ToolContext.Env.
 	BashEnv []string
+	// ChildCredential, when set, is the identity every process this run's
+	// tools start runs as (tool.ToolContext.ChildCredential), instead of the
+	// process-wide tool.ChildProcess.Credential. Subagents inherit it.
+	ChildCredential *tool.Credential
 
 	// Permission policy.
 	PermissionMode     permission.Mode
@@ -163,6 +181,10 @@ type QueryInput struct {
 	// ephemeral working-set edits (MicroCompact tool-result clearing), so the
 	// recorded transcript is the raw, full-fidelity history.
 	Recorder Recorder
+	// Ledger, when non-nil, records keyed side-effecting tool calls (see
+	// EffectLedger) so Resume can skip a call that already finished and flag one
+	// that only started. Nil keeps today's resume behaviour for every tool.
+	Ledger EffectLedger
 
 	// TokenBudget, when > 0, enables budget-driven continuation: after a turn
 	// with no tool calls, the agent is nudged to keep working until ~90% of the
@@ -174,6 +196,11 @@ type QueryInput struct {
 	// that is unknown it is 64000. A turn already running at that cap is not
 	// retried this way.
 	EscalateMaxTokens bool
+
+	// FinalOutput, when non-nil, requires the final answer to be a JSON
+	// document that satisfies a schema, with bounded repair turns (see
+	// FinalOutput). Nil = any final text completes the run.
+	FinalOutput *FinalOutput
 
 	// Settlement, when non-nil with a Prompt, runs a bounded wrap-up phase the
 	// moment a budget (MaxTurns/MaxDuration) is hit: it injects Prompt as a user
@@ -331,6 +358,17 @@ type Recorder interface {
 	RecordBoundary(meta llm.BoundaryMeta)
 }
 
+// EffectLedger records keyed, side-effecting tool calls (tool.EffectKeyed) so a
+// resume can tell a call that finished from one that only started
+// (implemented in package transcript). The harness derives the operation key
+// (tool.OperationKey) and calls StartEffect before dispatching the call and
+// FinishEffect after it returns, with the result the conversation will carry.
+// Nil disables the ledger: every tool then keeps today's resume behaviour.
+type EffectLedger interface {
+	StartEffect(key, toolName, toolUseID string)
+	FinishEffect(key, toolName, toolUseID string, content []llm.ContentBlock, isError bool, code llm.Code)
+}
+
 // HookRunner is the harness's view of the hook system (implemented in package
 // hook). Stop returns two distinct outcomes: preventContinuation (hard
 // terminate) and/or blockingErrors (inject + continue).
@@ -443,6 +481,8 @@ type loop struct {
 	stopDetail                   string // StopRequest.Detail of the request that ended the run
 	budget                       budgetTracker
 	lastContinue                 ContinueReason
+	outputRepairs                int             // repair turns taken for FinalOutput
+	output                       json.RawMessage // the validated final document (Terminal.Output)
 }
 
 // Stop reasons the loop acts on, as the adapters normalize them.
@@ -498,6 +538,30 @@ func (l *loop) injectTaskNotifications() bool {
 	l.messages = append(l.messages, msg)
 	l.record(msg, llm.Usage{})
 	return true
+}
+
+// injectSteers drains host steering messages from the SteerQueue and appends them
+// to the conversation as one user message, so the model sees them next turn.
+// atStop also delivers follow-ups (messages the host asked to hold until the loop
+// would otherwise stop). Returns true if any were injected.
+func (l *loop) injectSteers(atStop bool) bool {
+	if l.in.Steer == nil {
+		return false
+	}
+	steers := l.in.Steer.drain(atStop)
+	if len(steers) == 0 {
+		return false
+	}
+	msg := llm.UserText(strings.Join(steers, "\n"))
+	l.messages = append(l.messages, msg)
+	l.record(msg, llm.Usage{})
+	return true
+}
+
+// stopAfterRequested reports whether the host asked the run to stop cleanly after
+// the current step, consuming the request so it never carries into a later run.
+func (l *loop) stopAfterRequested() bool {
+	return l.in.Steer != nil && l.in.Steer.takeStop()
 }
 
 // recordNewBoundary persists a boundary that compaction just inserted (detected
@@ -586,6 +650,7 @@ func (l *loop) finish(reason TerminalReason, err error, text string) {
 		Turns:         l.turnCount,
 		Messages:      l.messages,
 		Text:          text,
+		Output:        l.output,
 	}
 	l.yield(Event{Kind: KindResult, Terminal: l.terminal}, nil)
 }
@@ -669,8 +734,10 @@ func (l *loop) run() {
 
 		// Non-destructive proactive compaction (MicroCompact → AutoCompact).
 		if l.in.Compactor != nil {
+			before := l.messages
 			l.messages = l.in.Compactor.Pre(l.ctx, l.messages, l.lastInputTokens)
 			l.absorbCompactionUsage()
+			l.messages = l.fireCompactionHooks(before, l.messages)
 			l.recordNewBoundary()
 		}
 		if l.in.Budget != nil {
@@ -713,9 +780,10 @@ func (l *loop) run() {
 			// Reactive recovery from prompt-too-long: one forced AutoCompact, then retry.
 			if l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr) && !l.hasAttemptedReactiveCompact {
 				l.hasAttemptedReactiveCompact = true
+				before := l.messages
 				if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
 					l.absorbCompactionUsage()
-					l.messages = msgs
+					l.messages = l.fireCompactionHooks(before, msgs)
 					l.recordNewBoundary()
 					l.lastContinue = ContinueReactiveCompactRetry
 					continue
@@ -802,16 +870,35 @@ func (l *loop) run() {
 				}
 			}
 			l.stopHookActive = false
+			// A host StopAfter ends the run cleanly here, with what the agent has;
+			// no pending steer or follow-up is delivered once a stop is asked.
+			if l.stopAfterRequested() {
+				l.finish(ReasonStopAfter, nil, asst.Text())
+				return
+			}
 			// Surface any background-task completions before ending the turn; if any
 			// landed, take another turn so the model can react to them.
 			if l.injectTaskNotifications() {
 				l.lastContinue = ContinueTaskNotification
 				continue
 			}
+			// Host steering: deliver pending steers and follow-ups (the loop would
+			// otherwise stop) and take another turn so the model acts on them.
+			if l.injectSteers(true) {
+				l.lastContinue = ContinueSteer
+				continue
+			}
 			// Token budget: nudge to keep working until ~90% / diminishing returns.
 			if l.in.TokenBudget > 0 && l.checkBudgetContinue() {
 				l.lastContinue = ContinueTokenBudget
 				continue
+			}
+			switch l.checkFinalOutput(asst.Text()) {
+			case outputRepair:
+				l.lastContinue = ContinueOutputRepair
+				continue
+			case outputRejected:
+				return
 			}
 			l.finish(ReasonCompleted, nil, asst.Text())
 			return
@@ -822,9 +909,18 @@ func (l *loop) run() {
 		// Surface any background-task completions that landed during this turn so
 		// the next model round sees them alongside the tool results.
 		l.injectTaskNotifications()
+		// Fold in any immediate host steers alongside the tool results, so the next
+		// model round sees them (follow-ups wait for a stop point).
+		l.injectSteers(false)
 		// Parent-ctx cancellation (pause / planner kill / shutdown) → real abort, no wrap-up.
 		if l.ctx.Err() != nil {
 			l.finish(ReasonAbortedTools, l.ctx.Err(), "")
+			return
+		}
+		// A host StopAfter ends the run cleanly after this step (the current tool
+		// step has finished and its results are recorded), with the partial result.
+		if l.stopAfterRequested() {
+			l.finish(ReasonStopAfter, nil, asst.Text())
 			return
 		}
 		// aborted with the parent still alive ⇒ the run's own MaxDuration deadline (on
@@ -880,6 +976,40 @@ func (l *loop) run() {
 		l.turnCount = nextTurn
 		l.lastContinue = ContinueNextTurn
 	}
+}
+
+// What checkFinalOutput decided about an answer.
+type outputVerdict int
+
+const (
+	outputAccepted outputVerdict = iota // nothing to check, or the answer is valid
+	outputRepair                        // a repair turn was appended: take another turn
+	outputRejected                      // no repair left: the run has finished
+)
+
+// checkFinalOutput checks the answer the run is about to complete with against
+// QueryInput.FinalOutput. A valid document is kept for Terminal.Output. An
+// invalid one gets a repair turn while repairs are left, and otherwise ends the
+// run with ReasonInvalidOutput.
+func (l *loop) checkFinalOutput(text string) outputVerdict {
+	fo := l.in.FinalOutput
+	if fo == nil {
+		return outputAccepted
+	}
+	doc, problem := checkFinalOutput(fo.Schema, text)
+	if problem == "" {
+		l.output = doc
+		return outputAccepted
+	}
+	if l.outputRepairs < fo.repairs() {
+		l.outputRepairs++
+		m := llm.UserText(fmt.Sprintf(repairPromptFormat, problem))
+		l.messages = append(l.messages, m)
+		l.record(m, llm.Usage{})
+		return outputRepair
+	}
+	l.finish(ReasonInvalidOutput, llm.WrapError(tool.CodeInvalidOutput, "", &OutputError{Problem: problem, Repairs: l.outputRepairs}), text)
+	return outputRejected
 }
 
 // appendToolResults appends the turn's tool results to the conversation as one
@@ -1146,19 +1276,48 @@ func (l *loop) requestMessages() []llm.Message {
 	return llm.MessagesForAPI(l.messages)
 }
 
+// keepReminderInView adds the system reminder to the history when the next
+// request would not hold it.
+func (l *loop) keepReminderInView() {
+	if l.in.SystemReminder == "" || HoldsReminder(l.requestMessages(), l.in.SystemReminder) {
+		return
+	}
+	msg := llm.UserText(l.in.SystemReminder)
+	l.messages = append(l.messages, msg)
+	l.record(msg, llm.Usage{})
+}
+
+// HoldsReminder reports whether reminder is the latest system reminder in msgs.
+// An older version of it does not count: versions are recognised by their first
+// two lines, which stay the same when the rest changes. A host that writes the
+// reminder into its own message uses it to say each version once.
+func HoldsReminder(msgs []llm.Message, reminder string) bool {
+	lead := reminder
+	if parts := strings.SplitAfterN(reminder, "\n", 3); len(parts) == 3 {
+		lead = parts[0] + parts[1]
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != llm.RoleUser {
+			continue
+		}
+		for k := len(msgs[i].Content) - 1; k >= 0; k-- {
+			if b := msgs[i].Content[k]; b.Type == llm.BlockText && strings.HasPrefix(b.Text, lead) {
+				return b.Text == reminder
+			}
+		}
+	}
+	return false
+}
+
 func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {
 	l.maybeInjectTodoReminder()
+	l.keepReminderInView()
 	msgs := l.requestMessages()
-	// The reminder and the working frame ride at the very end of the request,
-	// each as one text block of the last user message, and are counted as the
-	// volatile tail: the cache breakpoint goes before them, so everything the
-	// next request sends again is read back, and neither ever sits in front of
-	// content that is.
+	// The working frame rides at the very end of the request, as one text block of
+	// the last user message, and is counted as the volatile tail: the cache
+	// breakpoint goes before it, so everything the next request sends again is
+	// read back, and it never sits in front of content that is.
 	volatile := 0
-	if l.in.SystemReminder != "" {
-		msgs = withTrailingText(msgs, l.in.SystemReminder)
-		volatile++
-	}
 	if l.in.WorkingFrame != nil {
 		if frame := l.in.WorkingFrame(l.ctx); frame != "" {
 			msgs = withTrailingText(msgs, frame)
@@ -1402,7 +1561,7 @@ func jsonValid(s string) bool {
 
 // withTrailingText appends frame as a text block to the request's last user
 // message, copying so the loop's history is never touched. With no trailing user
-// message it adds one. It carries the system reminder and the working frame.
+// message it adds one. It carries the working frame.
 func withTrailingText(msgs []llm.Message, frame string) []llm.Message {
 	if frame == "" {
 		return msgs
