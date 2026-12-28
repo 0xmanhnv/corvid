@@ -135,6 +135,11 @@ func runTurn(ctx context.Context, sess *agentcore.Session, input string) {
 			fmt.Printf("\x1b[2m  ↳ %s\x1b[0m\n", status)
 		case harness.KindResult:
 			fmt.Println()
+			if ev.Terminal.Err != nil {
+				fmt.Fprintf(os.Stderr, "[error: %v]\n", ev.Terminal.Err)
+			} else if ev.Terminal.Reason != harness.ReasonCompleted {
+				fmt.Fprintf(os.Stderr, "[stopped early: %s]\n", ev.Terminal.Reason)
+			}
 		}
 	}
 }

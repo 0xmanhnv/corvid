@@ -4,6 +4,23 @@ Notable changes to Corvid, newest first. Releases are tagged `vX.Y.Z` from `v0.5
 on (earlier ones were `v0.4.4-p.N`); the
 entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
+## Unreleased
+
+### Changed
+
+- **The documentation is rewritten.** A README with a complete first program (also in
+  `examples/quickstart`), a step-by-step start, recipes with a "When something goes wrong"
+  section, and new guides for models, hooks, sessions, plan mode, observability and testing.
+  A test compiles every complete program in the docs.
+
+### Fixed
+
+- **The examples and `cmd/agentcore` report a failed run.** They checked only the error of
+  the iterator, so a wrong API key ended a run with no message. The error is in
+  `Terminal.Err` on the last event.
+- **`examples/security-audit` can use its subagent.** It ran in plan mode, which denied the
+  `Agent` tool.
+
 ## v0.6.0 (2026-12-28)
 
 ### Security

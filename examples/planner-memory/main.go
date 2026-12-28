@@ -74,6 +74,9 @@ func main() {
 				fmt.Printf("\n· %s\n", ev.ToolUse.Name)
 			case harness.KindResult:
 				fmt.Println()
+				if ev.Terminal.Err != nil {
+					fmt.Fprintf(os.Stderr, "[error: %v]\n", ev.Terminal.Err)
+				}
 			}
 		}
 	}

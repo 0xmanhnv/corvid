@@ -32,7 +32,7 @@ Corvid is a maintained fork of [Autumn-27/norma](https://github.com/Autumn-27/no
 
 ## Prerequisites
 
-- **Go 1.26+** (the `go` directive in [`go.mod`](go.mod)). The agent loop streams
+- **Go 1.27+** (the `go` directive in [`go.mod`](go.mod)). The agent loop streams
   through `iter`, which landed in Go 1.23.
 - No other toolchain is required. There is no Makefile and no code generation —
   everything is plain `go`.
@@ -57,9 +57,16 @@ by a scripted provider through `harness.QueryDeps`, tools run in temp dirs, and 
 MCP client talks over in-memory pipes. If a change needs the network to be tested, it
 probably needs a seam instead.
 
-Format any file you touch with `gofmt -w <file>` (or `gofmt -w .`). CI runs the same
-four checks on every pull request (`.github/workflows/ci.yml`), plus `go test -race ./...`
-as a job that does not block a merge yet; run them locally first.
+Format any file you touch with `gofmt -w <file>` (or `gofmt -w .`). CI
+(`.github/workflows/ci.yml`) runs three jobs on every pull request, and a failure in any of
+them blocks a merge:
+
+- the four checks above;
+- the race detector, `go test -race -timeout 25m ./...`, which takes several minutes;
+- `govulncheck`, for known vulnerabilities the code can reach.
+
+`otel/` is a module of its own, so `./...` at the root does not include it. If you change
+it or `harness.Tracer`, run the checks inside `otel/` too.
 
 ## Repository layout
 
@@ -72,7 +79,7 @@ permission/    The safety boundary: decisions, modes, the four-stage pipeline
 compaction/    Built-in non-destructive context-window management
 fold/          Opt-in model-driven compression core (pure library)
 foldadapter/   Wires fold into a Session
-hook/          Lifecycle hooks (eight hook points)
+hook/          Lifecycle hooks (ten hook points)
 subagent/      Context-isolated child agents (the Agent tool)
 coordinator/   Multi-agent coordination over subagents
 mcp/           Model Context Protocol: stdio + in-process servers
@@ -80,10 +87,12 @@ plan/          Plan mode (read-only exploration → approval → implement)
 memory/        File-backed long-term memory
 skill/         SKILL.md instruction packages
 transcript/    Append-only JSONL persistence + resume
+corvidtest/    A scripted provider for tests without a model
+otel/          OpenTelemetry adapter (a separate module)
 cmd/agentcore/ A runnable CLI demo (not imported by the library)
 examples/      Scenario wiring, end to end
 docs/          Architecture and subsystem guides
-docs_test.go   Checks the Markdown: links, anchors, cited paths, Mermaid
+docs_test.go   Checks the Markdown: links, anchors, cited paths, Mermaid, programs
 ```
 
 Dependencies flow one way: `llm`, `permission` and `fold` import nothing else in the
@@ -99,8 +108,10 @@ See the package map in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#2-package-map
   fails on a broken relative link or anchor, a backticked repository path that does
   not exist, a Go comment pointing at a missing `docs/` file, and Mermaid ids that are
   keywords (`end`, or `loop` / `alt` / `note` … as a sequence participant) or
-  unquoted labels containing brackets. It cannot check prose, so symbols, defaults and
-  counts still need a human eye.
+  unquoted labels containing brackets. It also compiles every Go block that starts with
+  `package`, and keeps the README's program equal to `examples/quickstart/main.go`. It
+  cannot check prose or shorter snippets, so symbols, defaults and counts still need a
+  human eye.
 - **The harness stays domain-neutral.** Corvid is an engine, not an application. It
   ships no preset system prompt and no scenario logic; those belong in `examples/` or
   in the host. Don't bake a use case into the core.

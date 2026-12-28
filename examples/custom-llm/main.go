@@ -76,8 +76,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
 		}
-		if ev.Kind == harness.KindText {
+		switch ev.Kind {
+		case harness.KindText:
 			fmt.Print(ev.Text)
+		case harness.KindResult:
+			if ev.Terminal.Err != nil {
+				fmt.Fprintln(os.Stderr, "error:", ev.Terminal.Err)
+				os.Exit(1)
+			}
 		}
 	}
 	fmt.Println()

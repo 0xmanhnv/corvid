@@ -1,70 +1,58 @@
 # Corvid documentation
 
-Corvid is a general-purpose **agent harness SDK in Go**: the engine that turns a
-language model into an autonomous agent — a streaming tool-use loop where the model
-reads, runs, and reasons its way through a task while the host keeps control of the
-prompt, the tools, and the safety boundary.
+New here? Do [Get started](getting-started.md): one program, built up in six steps.
 
-This is the documentation index. Start with a reading path, then dive into the
-architecture overview or a per-subsystem guide.
+## Find what you need
 
-## Start here
+| You want to | Read |
+|---|---|
+| Learn by building something | [Get started](getting-started.md) |
+| Do one specific thing, now | [Recipes](recipes.md) |
+| Find out why the agent does something odd | [When something goes wrong](recipes.md#when-something-goes-wrong) |
+| Look up a feature and the option that turns it on | [Capability matrix](CAPABILITIES.md) |
+| Understand how the parts fit | [Architecture](ARCHITECTURE.md) |
+| Look up a type or a function | [pkg.go.dev](https://pkg.go.dev/github.com/0xmanhnv/corvid) |
+| Read a complete program | [Examples](../examples/README.md) |
 
-**If you want to *use* Corvid to build an agent:**
+## Guides
 
-1. [Top-level README](../README.md) — what Corvid is, the quickstart, and the CLI demo.
-2. [Agent loop guide](guides/agent-loop.md) — what one `Prompt` actually does, and the
-   events you range over.
-3. [Tools guide](guides/tools.md) — the built-in toolset and how to add your own.
-4. [Permissions guide](guides/permissions.md) — the safety boundary you configure.
-5. [Compaction guide](guides/compaction.md) — keeping a long conversation inside the
-   context window.
-6. [Prompt caching guide](guides/prompt-caching.md) — keeping a long conversation
-   cheap.
-7. The runnable [`examples/`](../examples/) — six scenarios wired end to end.
+Each guide covers one part: how to use it, then how it behaves in the corners.
 
-**If you want to *understand or contribute to* Corvid:**
+**Build the agent**
 
-1. [ARCHITECTURE.md](ARCHITECTURE.md) — the whole system with diagrams and a package map.
-2. [CONTRIBUTING.md](../CONTRIBUTING.md) — build, test, layout, and conventions.
-3. The per-subsystem guides below, each next to its package.
-4. The package doc comments — every package opens with a precise summary; they are the
-   canonical source these docs are built from.
+- [Models](guides/models.md): connect a model, retries, rate limits, thinking, errors.
+- [Tools](guides/tools.md): the built-in set, your own tools, typed output, large catalogs.
+- [MCP](guides/mcp.md): tools from another program.
+- [Skills](guides/skills.md): procedures the agent loads when it needs them.
+- [Memory](guides/memory.md): facts that outlive a session.
 
-## Architecture
+**Keep control**
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — big picture, package map, the agent loop, the
-  permission pipeline, compaction, subagents, MCP / skills / memory / plan mode / hooks,
-  background jobs, the event model, and transcript/resume, with Mermaid diagrams.
-- [CAPABILITIES.md](CAPABILITIES.md) — the capability matrix: what Corvid can do, which
-  package owns it, and how to turn it on.
-- [brand/](brand/README.md) — the logo, wordmark, colours and how to use them.
+- [Permissions](guides/permissions.md): modes, rules, the approval callback, child processes.
+- [Hooks](guides/hooks.md): your code at ten points of a run.
+- [Plan mode](guides/plan-mode.md): read only until a plan is approved.
+- [Embedding](guides/embedding.md): an agent inside an unattended service.
 
-## Subsystem guides
+**Run it for a long time**
 
-One page per major subsystem. Deep but accurate; each cites the code.
+- [The agent loop](guides/agent-loop.md): turns, budgets, recovery, every way a run can end.
+- [Sessions](guides/sessions.md): continue, resume after a restart, steer a run in progress.
+- [Compaction](guides/compaction.md): staying inside the context window.
+- [Prompt caching](guides/prompt-caching.md): what keeps a long conversation cheap.
+- [Background jobs](guides/jobs.md): commands that outlast a turn.
+- [Subagents](guides/subagents.md): delegation and coordination.
 
-| Guide | Package | What it covers |
-|---|---|---|
-| [Agent loop](guides/agent-loop.md) | `harness` | The turn lifecycle, recovery paths, continuation gates, termination reasons. |
-| [Tools](guides/tools.md) | `tool` | The `CoreTool` contract, fail-closed defaults, the built-in set, output caps and spill stores, typed output, deferred tools. |
-| [Permissions](guides/permissions.md) | `permission` | Decisions, the six modes, deny-priority, the four-stage pipeline, rule syntax. |
-| [Compaction](guides/compaction.md) | `compaction`, `fold` | Non-destructive context management; built-in vs model-driven. |
-| [Prompt caching](guides/prompt-caching.md) | `llm`, `harness`, `compaction` | Keeping the prompt cache warm: what is marked, session settings, what breaks the cache, reading usage, retries. |
-| [Subagents](guides/subagents.md) | `subagent`, `coordinator` | Context-isolated delegation and multi-agent coordination. |
-| [MCP](guides/mcp.md) | `mcp` | External and in-process Model Context Protocol tools. |
-| [Skills](guides/skills.md) | `skill` | Named instruction packages that survive compaction. |
-| [Memory](guides/memory.md) | `memory` | File-backed long-term memory and auto-injection. |
-| [Background jobs](guides/jobs.md) | `tool` (Manager) | Out-of-band tasks, their notifications, and the output and memory caps. |
-| [Embedding](guides/embedding.md) | `agentcore` | Linking corvid into an unattended service: the embedded profile, what is linked, the extension points. |
-| [fold upstream sync](guides/fold-upstream-sync.md) | `fold`, `foldadapter` | Where the `fold` port comes from, and every upstream change since: ported, deferred or skipped. |
+**Watch and test it**
 
-## Conventions in these docs
+- [Observability](guides/observability.md): events, usage, traces, tool results.
+- [Testing](guides/testing.md): a scripted model, no network.
 
-- **Code wins.** Every architectural claim is checked against the source and cites a
-  package or file. If a doc and the code disagree, the code is right — please open an
-  issue.
-- **Domain-neutral.** Corvid is a harness, not an application. These docs describe the
-  engine, never a specific product built on it.
-- **Stable vocabulary.** The same word means the same thing everywhere: *turn*, *tool
-  call*, *boundary*, *mode*, *terminal reason*.
+## For contributors
+
+- [CONTRIBUTING.md](../CONTRIBUTING.md): build, test, layout, conventions.
+- [fold upstream sync](guides/fold-upstream-sync.md): where the `fold` port comes from.
+- [brand/](brand/README.md): logo, colours, how to use them.
+
+These pages describe the code on the branch you are reading. Links, paths, diagrams and
+complete programs are checked by a test (`docs_test.go`). If a page and the code disagree,
+the code is right; please open an issue.

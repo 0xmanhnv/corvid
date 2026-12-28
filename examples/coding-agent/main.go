@@ -139,6 +139,9 @@ func runTurn(sess *agentcore.Session, input string) {
 			}
 		case harness.KindResult:
 			fmt.Println()
+			if ev.Terminal.Err != nil {
+				fmt.Fprintf(os.Stderr, "[error: %v]\n", ev.Terminal.Err)
+			}
 		}
 	}
 }

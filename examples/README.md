@@ -1,33 +1,31 @@
 # Examples
 
-Each example is a self-contained `package main` that wires Corvid for one scenario.
-They share no framework code — the point is to show how little it takes to assemble an
-agent from the library, and how the same loop drives very different behavior depending
-only on the prompt, the tools, and the policy you hand it.
+Each example is one file you can read from top to bottom. They share no code, so you
+can copy the one closest to what you need.
 
-All examples read the model name from `AGENT_MODEL` and need an API key for the
-provider they use (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). Most fall back to a
-default model; `coding-agent` has none, so give it `-model` or `AGENT_MODEL`. They
-compile as part of `go build ./...`.
+| Example | Shows | Format | Run |
+|---|---|---|---|
+| [`quickstart`](quickstart/) | the program in the README: one tool, one question | Anthropic | `go run ./examples/quickstart` |
+| [`minimal`](minimal/) | the standard file and shell tools | OpenAI | `go run ./examples/minimal` |
+| [`custom-llm`](custom-llm/) | another model, another kind of agent, your own tool | OpenAI | `go run ./examples/custom-llm` |
+| [`coding-agent`](coding-agent/) | an interactive coding agent: approval, a hook, a to-do list, compaction | OpenAI, or `-provider anthropic` | `go run ./examples/coding-agent -model your-model` |
+| [`security-audit`](security-audit/) | a read-only reviewer that hands work to a subagent | OpenAI | `go run ./examples/security-audit` |
+| [`planner-memory`](planner-memory/) | plan mode, and memory that outlives the session | Anthropic | `go run ./examples/planner-memory` |
+| [`coordinator`](coordinator/) | several workers at once, started by code and by a model | OpenAI | `go run ./examples/coordinator` |
 
-| Example | Demonstrates | Run |
-|---|---|---|
-| [`minimal`](minimal/) | The smallest useful agent: provider + host prompt + default toolset + the streaming loop. | `go run ./examples/minimal` |
-| [`custom-llm`](custom-llm/) | Pointing the SDK at any model (OpenAI/Anthropic/DeepSeek), a custom non-coding system prompt, and a custom tool. | `go run ./examples/custom-llm` |
-| [`coding-agent`](coding-agent/) | A full coding agent: interactive permission prompts, a `PreToolUse` hook, TodoWrite planning, and compaction. | `go run ./examples/coding-agent -model gpt-4o` |
-| [`security-audit`](security-audit/) | A read-only auditor that delegates deeper work to a subagent (context isolation). | `go run ./examples/security-audit` |
-| [`planner-memory`](planner-memory/) | Plan mode (explore → approve → implement) plus persistent long-term memory. | `go run ./examples/planner-memory` |
-| [`coordinator`](coordinator/) | A coordinator that decomposes work and fans it out to isolated worker subagents. | `go run ./examples/coordinator` |
+## Before you run one
 
-## Reading order
+- Set the key for the format: `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. For another
+  endpoint also set `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`.
+- Set `AGENT_MODEL` to a model your endpoint has. `quickstart` and `coding-agent` need it;
+  the others have a default.
+- They work in the current directory.
 
-If you are new to the library, start with **`minimal`** (the quickstart as a program),
-then **`custom-llm`** (how the provider, prompt, and tools are the only things that
-change between scenarios). From there pick the example closest to what you are building.
+**`minimal` and `custom-llm` run every tool call without asking** (`permission.ModeBypass`).
+For `minimal` that includes shell commands: run it in a directory you can afford to lose.
+`coding-agent` shows the normal way, a `CanUseTool` function that asks first. See
+[permissions](../docs/guides/permissions.md).
 
-## A note on permissions
+## Where to start
 
-`minimal` and `custom-llm` use `permission.ModeBypass` so they run without prompting —
-appropriate for a local demo, not for anything that touches real systems. The
-`coding-agent` example shows the realistic path: a `CanUseTool` callback that asks
-before every mutating action. See the [permissions guide](../docs/guides/permissions.md).
+Read `quickstart`, then do [Get started](../docs/getting-started.md), which builds on it.

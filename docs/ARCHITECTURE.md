@@ -1,9 +1,8 @@
 # Corvid Architecture
 
-> How the pieces fit together, verified against the source on the `dev` branch.
-> Every diagram below reflects real control flow; package and file paths are cited so
-> you can read the code next to the prose. When a doc and the code disagree, the code wins —
-> please open an issue.
+> How the pieces fit together, with the files to read next to the prose. How to use each
+> part is in the [guides](README.md#guides). If this page and the code disagree, the code is
+> right; please open an issue.
 
 Corvid is an **agent harness**: the machinery that turns a language model into an
 autonomous agent. A host supplies a model, a system prompt, a set of tools, and a
@@ -51,7 +50,7 @@ flowchart TB
     Tools["tool.Registry<br/>file / shell / network / deferred"]
     Perm["permission.Evaluate<br/>four-stage pipeline"]
     Ctx["Compactor<br/>compaction · fold"]
-    Hooks["hook.Registry<br/>8 lifecycle points"]
+    Hooks["hook.Registry<br/>ten lifecycle points"]
 
     Host --> Core
     Core --> Loop
@@ -132,7 +131,7 @@ flowchart TD
 | `permission` | The safety boundary: decisions, modes, rule matching, and the four-stage `Evaluate` pipeline. | stdlib only |
 | `harness` | The loop: streaming a turn, scheduling and executing tools, recovery, Stop/budget gates, cancellation. | `llm`, `tool`, `permission` |
 | `compaction` | Built-in context-window management (MicroCompact, AutoCompact, Reactive) with a circuit breaker. | `llm` |
-| `hook` | Eight lifecycle callbacks; a `Registry` that satisfies `harness.HookRunner`. | `llm` |
+| `hook` | Ten lifecycle callbacks; a `Registry` that satisfies `harness.HookRunner`. | `llm`, `permission` |
 | `subagent` | Delegation to isolated child agents via an `Agent` tool, with a depth guard. | `harness`, `llm`, `permission`, `tool`, `transcript` |
 | `coordinator` | A top-level agent that fans work out to `worker` subagents (LLM-driven or programmatic). | `subagent`, `harness`, `llm`, `permission`, `tool` |
 | `mcp` | Model Context Protocol: a stdio JSON-RPC client and in-process servers, each tool adapted as `mcp__<server>__<tool>`. | `llm`, `permission`, `tool` |
@@ -143,6 +142,8 @@ flowchart TD
 | `fold` | An opt-in, model-driven context-compression engine: a pure core that decides *when* and *what* to compress while the model writes the summaries. | stdlib only |
 | `foldadapter` | Wires `fold` into a `Session` (a `Compactor` + a `Compress` tool + resident prompt). | `fold`, `agentcore`, `compaction`, `llm`, `permission`, `tool` |
 | `agentcore` | The public `Session` / `Options` / `Run` entry point. It builds the tool registry, permission settings, context manager, plan mode, memory, skills and transcript for a session and runs the loop. | `harness`, `compaction`, `plan`, `memory`, `skill`, `transcript`, `tool`, `permission`, `llm` |
+| `corvidtest` | A scripted `llm.Provider` for tests without a model. | `llm` |
+| `otel` | OpenTelemetry adapter for `harness.Tracer`. A module of its own, so the core does not depend on OpenTelemetry. | `harness` |
 
 `cmd/agentcore` is a runnable CLI demo; `examples/` holds scenario wiring. Neither is
 imported by the library.
@@ -198,11 +199,9 @@ Key invariants, each enforced in `loop.run`:
   in flight. The one exception is a tool that overruns `MaxDuration`: its
   `toolCtx` deadline interrupts it, and the loop then enters the wrap-up phase on
   the live parent context rather than aborting.
-- **Termination is typed.** Every exit carries a `harness.TerminalReason`
-  (`completed`, `max_turns`, `timeout`, `model_error`, `refusal`, `prompt_too_long`,
-  `aborted_streaming`, `aborted_tools`, `stop_hook_prevented`, `hook_stopped`,
-  `blocking_limit`, `image_error`) on the final `KindResult` event (`harness/event.go`),
-  along with the provider's stop reason for the last model turn.
+- **Termination is typed.** Every exit carries a `harness.TerminalReason` on the final
+  `KindResult` event, with the error if there was one and the provider's stop reason
+  ([all of them](guides/agent-loop.md#termination-reasons)).
 - **An incomplete tool call never runs.** A call still arriving when the stream
   breaks is dropped; a call whose arguments were cut off by `max_tokens` is answered
   with a `truncated` error. Calls that did run before a stream error stay in the
@@ -275,215 +274,106 @@ With the strict values:
 
 ### The four-stage pipeline
 
-`permission.Evaluate` (`permission/permission.go`) combines the tool's own verdict
-with the host's rules and the active mode. The order encodes **deny-priority**: an
-explicit deny wins over every mode, including bypass.
-
-```mermaid
-flowchart TD
-    In([Request]) --> S1{Stage 1 — deny}
-    S1 -->|disallow rule matches| D1[DENY]
-    S1 -->|tool self-denies| D1
-    S1 -->|no| S2{Stage 2 — mode}
-    S2 -->|bypassPermissions| A2[ALLOW]
-    S2 -->|plan + not read-only| D2[DENY]
-    S2 -->|plan + read-only| A2
-    S2 -->|else| S3{Stage 3 — allow}
-    S3 -->|allow rule matches| A3[ALLOW]
-    S3 -->|acceptEdits + edit tool| A3
-    S3 -->|tool is read-only| A3
-    S3 -->|tool self-allows| A3
-    S3 -->|no| S4{Stage 4 — ask}
-    S4 -->|dontAsk / auto| D4[DENY]
-    S4 -->|CanUseTool callback| Ask[ALLOW / DENY / ASK result]
-    S4 -->|no handler| D4
-```
-
-The six modes (`permission.Mode`): `default` (ask for anything not read-only unless
-a rule allows), `acceptEdits` (auto-allow Write/Edit/NotebookEdit), `bypassPermissions`
-(allow all except deny rules), `plan` (read-only only), and `dontAsk` and `auto`
-(never prompt: whatever stage 3 does not allow is denied). In `Evaluate` the last
-two behave the same; they differ only in their denial message and in how strict
-`harness.StricterMode` ranks them when a subagent's mode is reconciled with its
-parent's (`auto` counts as less strict).
+`permission.Evaluate` (`permission/permission.go`) combines the tool's own verdict with the
+host's rules and the active mode, in four stages: deny, mode, allow, ask. The order is the
+policy: an explicit deny wins over every mode, bypass included, and a call that reaches the
+last stage with nobody to ask is denied. The [permissions guide](guides/permissions.md) has
+the diagram, the six modes and the rule syntax.
 
 ### The built-in toolset
 
-`tool.DefaultTools()` returns **Read, Write, Edit, MultiEdit, LS, Glob, Grep, Bash**,
-plus **sleep** (a context-cancellable wait that pairs with background execution).
-A `Session` also adds the background-task tools (**TaskOutput, TaskStop, TaskList,
-Monitor**) unless background tasks are disabled. Everything else is opt-in through
-its own constructor or `Options` field: network tools (**WebFetch**, **web_search**),
-stateful planning (**TodoWrite**), structured questions (**AskUserQuestion**), the
-interactive PTY shell tools (`tool.ShellSessionTools`: shell_open, shell_send,
-shell_read, shell_list, shell_close), and **deferred tools**, whose schemas are
-withheld from the model to save context and discovered on demand via
-`SearchExtraTools` / `ExecuteExtraTool`.
+`tool.DefaultTools()` returns the file, search and shell tools, and a `Session` adds the
+background-task tools. Everything else is opt-in through a constructor or an `Options`
+field; the [tools guide](guides/tools.md#the-built-in-toolset) lists them. **Deferred
+tools** keep their schemas out of the request until the model looks for them, through
+`SearchExtraTools` and `ExecuteExtraTool`.
 
-An `Embedded` session (`agentcore.Options.Embedded`) adds none of these by default:
-it holds only the tools the host passes, never runs in `bypassPermissions`, and has a
-default turn limit. See the [embedding guide](guides/embedding.md).
+An `Embedded` session (`agentcore.Options.Embedded`) adds none of these by default: it holds
+only the tools the host passes, never runs in `bypassPermissions`, and has a default turn
+limit. See the [embedding guide](guides/embedding.md).
 
 ---
 
 ## 5. Context and compaction
 
-Corvid keeps a conversation inside the model's window **non-destructively**: history
-is retained in full; only the projection sent to the provider shrinks. There are two
-independent, mutually exclusive context managers — a session holds exactly one.
+Corvid keeps a conversation inside the model's window **non-destructively**: history is
+retained in full, and only the projection sent to the provider shrinks. There are two
+context managers. A session holds exactly one, enforced in `agentcore.NewSession`.
 
 ### Built-in compaction (`compaction`)
 
-Three mechanisms run from `Compactor.Pre` (and `Reactive`) in `compaction/compaction.go`:
+`Compactor.Pre` runs before every request, `Reactive` after a prompt-too-long error
+(`compaction/compaction.go`):
 
-```mermaid
-flowchart TD
-    Pre([Compactor.Pre]) --> Micro{"tokens > 60% of<br/>effective window?"}
-    Micro -->|no| Keep[send as-is]
-    Micro -->|yes| Due{summary due?}
-    Due -->|no| Batch{"old results ≥<br/>MicroMinFree?"}
-    Batch -->|no| Keep
-    Batch -->|yes| MC["MicroCompact:<br/>clear every old compactable<br/>tool result in one pass<br/>(keep most recent 5)"]
-    Due -->|"yes, and a batch<br/>clear is enough"| MC
-    Due -->|yes| AC["AutoCompact:<br/>summarize the head,<br/>insert boundary + summary"]
-    AC --> Trip{summarizer failed<br/>3× in a row?}
-    Trip -->|yes| Breaker["circuit breaker opens;<br/>half-open after a cool-down<br/>or enough growth"]
+- **MicroCompact** clears the bodies of old tool results that can be read again, in batches,
+  so the history stays byte-stable between passes and the prompt cache keeps matching.
+- **AutoCompact** summarizes the older part behind a `compact_boundary` marker. Only what
+  follows the last boundary is sent (`llm.MessagesForAPI`). Skills whose instructions were
+  summarized over are added again word for word.
+- **Reactive** forces one AutoCompact and retries the turn once.
+- A **circuit breaker** stops asking a summarizer that keeps failing.
 
-    Overflow([prompt-too-long error]) --> Reactive["Reactive:<br/>force one AutoCompact, retry once"]
-```
-
-- **MicroCompact** clears the bodies of stale *compactable* tool results
-  (file reads, shell, grep/glob, web, edit/write), keeping the most recent five, once
-  the context passes 60% of the effective window (the window minus the summary
-  reservation). It works in batches: a pass runs only when it frees at least
-  `Config.MicroMinFree`, and the history is byte-stable between passes, so the
-  provider's prompt cache keeps matching. It is non-destructive: a cleared result can
-  be re-read.
-- **AutoCompact** summarizes the working head behind a `compact_boundary` marker at
-  the token threshold, or predictively when the next turn would overflow. The full
-  history stays in the array; only messages after the last boundary are sent
-  (`llm.MessagesForAPI`). Thresholds are derived from the window minus a summary
-  reservation and a tiered buffer. The kept tail is a token budget cut at turn
-  boundaries (`compaction/tail.go`); the summary request is built on the run's own
-  request prefix so it reads the prompt cache; a summary that does not shrink the view
-  is rejected.
-- **Reactive** handles a `prompt-too-long` (413) error by forcing one AutoCompact and
-  retrying the turn exactly once (`loop.run`, guarded by `hasAttemptedReactiveCompact`).
-- A **circuit breaker** (`maxAutoCompactFails = 3`) stops the compactor from
-  retrying a summarizer that keeps failing, and lets one attempt through again after
-  a cool-down or once the conversation has grown.
-- Every pass, and every pass that was due and skipped, is reported to
-  `Config.OnEvent` with a typed reason and tokens before and after.
-
-> Note: `Snip` and `Context-Collapse` are **intentionally absent** — see the package
-> doc comment in `compaction/compaction.go` for why. (Earlier descriptions that list
-> them are stale.)
-
-**Skill re-injection.** When a boundary summarizes over a skill invocation, the
-summary is lossy for procedural instructions. AutoCompact re-injects the latest
-invocation of each affected skill verbatim just after the summary, newest-first,
-under a per-skill and total token budget, so standing guidance survives compaction
-(`compaction.reinjectSkills`).
+`Snip` and `Context-Collapse` are intentionally absent; the package comment in
+`compaction/compaction.go` says why.
 
 ### Model-driven compression (`fold` / `foldadapter`)
 
-`fold` is an opt-in alternative that inverts the usual model: instead of the harness
-summarizing, the **model** writes the summaries through a `Compress` tool, and `fold`
-decides *when* to compress, *which* range, tracks state, and prunes. The core is a
-pure library with no I/O and no model calls — the summarizer is reduced to a string
-argument. It plugs in as a `harness.ContextView` that projects the request view per
-turn without mutating history.
+`fold` turns this around: the **model** writes the summaries through a `Compress` tool, and
+`fold` decides when to compress and which range, keeps the state, and prunes. The core is a
+pure library with no I/O and no model calls. It plugs in as a `harness.ContextView`, which
+projects each request without changing the history.
 
-`foldadapter.Enable(opts, …)` is the single, all-or-nothing entry point: it attaches a
-`Compactor`, adds the `Compress` tool, and appends the resident prompt sections
-together (they must live or die together). Enabling it disables the built-in
-`compaction` — the two are mutually exclusive, enforced in `agentcore.NewSession`.
-Originals are preserved in a host-specified archive directory, and compression state
-can be inherited across forks and subagents.
+`foldadapter.Enable(opts, …)` is the single entry point: it attaches the `Compactor`, the
+`Compress` tool and the prompt sections together, and takes the place of the built-in
+`compaction`. Originals are kept in an archive directory the host names.
 
-See the [compaction guide](guides/compaction.md) for the full walkthrough.
+Thresholds, settings and how to choose are in the [compaction guide](guides/compaction.md).
 
 ---
 
 ## 6. Subagents and coordination
 
-A **subagent** (`subagent/subagent.go`) is the same harness loop run with its own
-prompt, tool subset, and permission mode — giving context isolation. It is exposed
-to the parent as an `Agent` tool; recursion is bounded by a depth guard carried on
-the context (`MaxDepth`, default 3). A child inherits its parent's deny and allow
-rules, and runs in the stricter of its own and its parent's permission mode
-(`harness.StricterMode`), so delegation never loosens the policy.
+A **subagent** (`subagent/subagent.go`) is the same loop run with its own prompt, tools and
+permission mode, in a conversation of its own. The parent sees it as an `Agent` tool. A depth
+guard on the context bounds recursion (`MaxDepth`, default 3). A child inherits its parent's
+rules and runs in the stricter of the two permission modes (`harness.StricterMode`), so
+delegation never loosens the policy.
 
-**Coordinator mode** (`coordinator/coordinator.go`) is a pattern on top of subagents:
-a top-level agent that decomposes work and delegates each unit to isolated `worker`
-subagents rather than doing it itself. Two paths:
+**Coordinator mode** (`coordinator/coordinator.go`) is a pattern on top: an agent that only
+hands out work. Either the model starts `worker` subagents through the `Agent` tool, or your
+code does with `RunParallel` (at most `MaxParallel` at once, default 4).
 
-```mermaid
-flowchart TD
-    subgraph LLM["LLM-driven"]
-        C1[coordinator model] -->|Agent tool| W1[worker]
-        C1 -->|Agent tool| W2[worker]
-    end
-    subgraph Prog["Programmatic"]
-        RP["RunParallel(tasks)"] --> P1[worker]
-        RP --> P2[worker]
-        RP --> P3[worker]
-        P1 & P2 & P3 --> Agg[collected results]
-    end
-```
-
-The LLM-driven path exposes the `Agent` tool plus a system segment so the model
-spawns workers itself; the programmatic `RunParallel` fans tasks out concurrently
-(bounded by `MaxParallel`, default 4) and returns their results.
+See the [subagents guide](guides/subagents.md).
 
 ---
 
 ## 7. MCP, skills, memory, plan mode, hooks
 
-- **MCP** (`mcp/mcp.go`) speaks JSON-RPC 2.0 over newline-delimited stdio to external
-  servers and also supports in-process servers (plain Go functions). Every MCP tool
-  is adapted to a `tool.CoreTool` named `mcp__<server>__<tool>`, so the rest of the
-  system treats it like any other tool.
-- **Skills** (`skill/skill.go`) are named instruction packages: a `SKILL.md` with
-  YAML frontmatter (`name`, `description`, optional `license` / `compatibility` /
-  `mcps`) plus a Markdown body. Invoking one injects its procedure as an independent
-  message that becomes standing guidance (and is re-injected across compaction
-  boundaries). A skill may declare MCP servers in `mcps`; the host's
-  `skill.Registry.OnInvoke` callback unlocks their deferred tools when it loads.
-- **Memory** (`memory/memory.go`) stores facts as Markdown-with-frontmatter files
-  indexed by `MEMORY.md`. The agent recalls relevant memories and records new ones
-  via tools; with `AutoInject`, the most relevant memories are appended to each
-  prompt.
-- **Plan mode** (`plan/plan.go`) runs the agent read-only (mode `plan`), either from
-  the start (`PlanOptions.StartInPlanMode`) or once the model calls `EnterPlanMode`.
-  It explores, drafts a plan, and calls `ExitPlanMode` to present it. On approval a
-  `Controller` flips the live permission mode to the target (default `acceptEdits`);
-  the harness reads the mode through `QueryInput.PermissionModeFunc` so the change
-  takes effect mid-loop.
-- **Hooks** (`hook/hook.go`) are Go callbacks at eight points: `PreToolUse` (may block
-  the call or rewrite its input; a decision other than `"block"`, `"approve"` or empty also blocks, unless `permission.Policy.HookDecisions` is "ignore_unknown"), `PostToolUse` / `PostToolUseFailure`, `Stop` (may end
-  the run or force another turn), `UserPromptSubmit` (may add context to the prompt),
-  `SessionStart`, `SessionEnd` and `SubagentStart`. A `hook.Registry` goes in
-  `Options.Hooks`. The loop fires the tool and Stop hooks, `Session.Prompt` fires
-  `SessionStart` (on the first prompt) and `UserPromptSubmit`, and the `Agent` tool
-  fires `SubagentStart` when its `subagent.Config.Hooks` is a registry. Nothing fires
-  `SessionEnd` for you: call `Registry.FireSessionEnd` when the host is done.
+Each of these is a package that offers tools or callbacks and is wired in through
+`agentcore.Options`. The loop knows none of them by name.
+
+| Part | How it joins the loop | Guide |
+|---|---|---|
+| MCP (`mcp/mcp.go`) | each server tool becomes a `tool.CoreTool` named `mcp__<server>__<tool>` | [MCP](guides/mcp.md) |
+| Skills (`skill/skill.go`) | a `Skill` tool puts a `SKILL.md` body into the conversation as a message of its own; `Registry.OnInvoke` can unlock deferred tools | [skills](guides/skills.md) |
+| Memory (`memory/memory.go`) | two tools over a directory of Markdown files; `AutoInject` adds matching facts to a prompt | [memory](guides/memory.md) |
+| Plan mode (`plan/plan.go`) | a `Controller` holds the live permission mode; the loop reads it through `QueryInput.PermissionModeFunc`, so an approval takes effect in the middle of a run | [plan mode](guides/plan-mode.md) |
+| Hooks (`hook/hook.go`) | a `Registry` implements `harness.HookRunner` | [hooks](guides/hooks.md) |
+
+Who fires the ten hook points: the loop fires `PreToolUse`, `PostToolUse`,
+`PostToolUseFailure`, `Stop`, `PreCompact` and `PostCompact`; `Session.Prompt` fires
+`SessionStart` and `UserPromptSubmit`; the `Agent` tool fires `SubagentStart`. Nothing fires
+`SessionEnd` for you: call `Registry.FireSessionEnd`.
 
 ---
 
 ## 8. Background jobs
 
-When background tasks are enabled, a per-session `tool.Manager` runs long commands
-out of band, and the loop drains their completion notifications into the conversation
-between turns (`loop.injectTaskNotifications`) so the model learns when work finishes
-— including provoking an extra turn so it can react. **Bash** with
-`run_in_background` and **Monitor** start tasks; **TaskOutput**, **TaskList** and
-**TaskStop** read and control them. On Linux every spawned task is also
-bounded by a per-task memory cap (`AGENT_CORE_TASK_MEM_CAP`, default 80% of the
-cgroup or host memory budget) that kills the process group of a leaking command; see
-[jobs → Safety](guides/jobs.md#safety).
-Background tasks can be disabled globally
-(`AGENT_CORE_DISABLE_BACKGROUND_TASKS`) or per-session (`Options.DisableBackgroundTasks`).
+A per-session `tool.Manager` runs long commands out of band. The loop puts their completion
+notices into the conversation between turns (`loop.injectTaskNotifications`), and takes an
+extra turn if the model was about to stop, so it can react. The manager bounds the output
+and, on Linux, the memory of every command. Tools, limits and how to turn it off are in the
+[jobs guide](guides/jobs.md).
 
 ---
 
@@ -528,31 +418,26 @@ response arrives.
 
 ## 10. Transcript and resume
 
-With a `transcript.Store` configured, the loop persists the conversation as an
-append-only JSONL log through a `Recorder` (`harness/query.go`). It records every
-message as it is born, in order, so the log holds the full-fidelity history. When
-compaction inserts a boundary, the boundary marker, the summary and a second copy of
-the kept recent tail are recorded, plus a separate boundary record for observability;
-MicroCompact's tool-result clearing is never recorded. `Session.Resume(id)` reloads
-the log and rebuilds the message history and cumulative usage. A trailing tool call
-whose result never landed (a crash mid-tool) is kept and answered with a synthetic
-error result saying the call was interrupted and may have executed, so the model
-checks before repeating a side effect and the provider never sees a dangling
-`tool_use`; that result is appended to the log as well. Each append is a single
-write of the record and its newline, and `Store.SetSync` adds an fsync per append. A
-line that cannot be decoded — the last one, when a write was cut short — is skipped
-instead of failing the file: `Store.LoadReport` lists what was skipped, and `Resume`
-passes it to `Options.OnWarn`. Because the post-boundary working set is in the log, a resumed
-session continues from the compacted view instead of summarizing again. A rewind
-record (`transcript.Store.Rewind`) moves the conversation back to an earlier message
-without deleting anything from the file. Subagents write their own sidechain files
-under the same store.
+With a `transcript.Store`, the loop writes every message to an append-only JSONL file as it
+is born, through a `Recorder` (`harness/query.go`).
+
+- **Compaction** adds the boundary marker, the summary and a second copy of the kept tail,
+  so a resumed session continues from the short view and does not summarize again.
+  MicroCompact's clearing is never recorded.
+- **`Session.Resume`** rebuilds the messages and the usage. A tool call without a result is
+  answered with one that says it was interrupted and may have run, so the provider never
+  sees a dangling `tool_use`. For a tool that declares an effect class, a ledger beside the
+  transcript says more.
+- **Each append** is a single write of the record and its newline. A line that cannot be
+  read is skipped and reported, and does not fail the file.
+- **`Store.Rewind`** appends a record that moves the conversation back; it deletes nothing.
+- **Subagents** write files of their own under the same store.
+
+How to use it: [sessions guide](guides/sessions.md).
 
 ---
 
 ## Where to read next
 
-- [docs/README.md](README.md) — the documentation index and reading paths.
-- The per-subsystem guides under [docs/guides/](guides/).
-- The package doc comments — every package opens with a precise summary, and they are
-  the canonical source this document is built from.
+- [The documentation index](README.md), with every guide.
+- The package comments: each package opens with a summary of its job.

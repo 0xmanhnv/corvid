@@ -75,6 +75,11 @@ func main() {
 			fmt.Print(ev.Text)
 		case harness.KindToolUse:
 			fmt.Printf("\n· delegating: %s\n", ev.ToolUse.Name)
+		case harness.KindResult:
+			if ev.Terminal.Err != nil {
+				fmt.Fprintln(os.Stderr, "error:", ev.Terminal.Err)
+				os.Exit(1)
+			}
 		}
 	}
 	fmt.Println()

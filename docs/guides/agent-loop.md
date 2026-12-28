@@ -109,19 +109,39 @@ wrap-up on the live parent context instead of aborting.
 
 ## Termination reasons
 
-Every exit carries a typed `TerminalReason` on the final `KindResult` event
-(`harness/event.go`): `completed`, `max_turns`, `timeout`, `model_error`,
-`refusal`, `prompt_too_long`, `aborted_streaming`, `aborted_tools`,
-`stop_hook_prevented`, `hook_stopped`, `blocking_limit`, `image_error`,
-`stop_requested`, `budget_exhausted`, `context_exhausted`, `invalid_output`. The `Terminal`
-struct also carries the error (if any), the stop reason the provider gave for the
-last model turn (`StopReason`), the run's own usage, what its subagents used
-(`SubagentUsage`, kept separate), the turn count, a full message snapshot, and the
-assistant's final text (with `FinalOutput`, also the checked document in
-`Terminal.Output`). `Terminal.Usage` covers that one `Prompt`;
-`Session.Usage()` is the running total for the session, including what a resumed
-transcript had recorded, and `Session.LastUsage()` is the most recent prompt alone. If the host stops ranging before the end, no `KindResult` is sent;
-`QueryInput.OnExit` still receives a `Terminal` with reason `consumer_stopped`.
+The last event of a run is `KindResult`, and its `Terminal` says how the run ended
+(`harness/event.go`). Check two fields: `Err` is set when the run failed, and `Reason` says
+why it stopped. A run that hit a limit has no error, so `Err == nil` alone does not mean
+the work is finished.
+
+| `Reason` | What happened | `Err` |
+|---|---|---|
+| `completed` | the model finished | nil |
+| `max_turns`, `timeout` | `MaxTurns` or `MaxDuration` was reached | nil |
+| `budget_exhausted` | the `Budget` allowed no further model call | nil, or the request's own |
+| `stop_requested` | `StopCheck` ended the run; `Detail` says why | nil, or the request's own |
+| `stop_after` | the host called `StopAfter` | nil |
+| `stop_hook_prevented` | a Stop hook ended the run | nil |
+| `context_exhausted` | `StopCheck` found that the conversation cannot fit any more | `context_overflow`, or the request's own |
+| `invalid_output` | the answer did not satisfy `FinalOutput` after the repairs | `invalid_output` |
+| `prompt_too_long` | the request was too large and compacting once did not help | the provider's error |
+| `model_error` | the model call failed; without a compactor this includes a request that is too large | the provider's error |
+| `refusal` | the model declined to continue | `refusal` |
+| `aborted_streaming`, `aborted_tools` | the context was cancelled, while the model wrote or while tools ran | the context's error |
+| `consumer_stopped` | the host stopped ranging. There is no `KindResult`; only `QueryInput.OnExit` sees it | nil |
+
+`blocking_limit`, `image_error` and `hook_stopped` are declared too, but the loop does not
+end a run with them today.
+
+`Terminal` also has:
+
+- `StopReason`: what the provider gave for the last model turn. `max_tokens` means the
+  text was cut off.
+- `Text`: the assistant's final text. With `FinalOutput`, `Output` is the checked document.
+- `Usage` for this one `Prompt`, and `SubagentUsage` for its subagents, kept separate.
+  `Session.Usage()` is the total for the session, including what a resumed transcript had
+  recorded; `Session.LastUsage()` is the last prompt alone.
+- `Turns`, and `Messages`, the whole conversation.
 
 ## Ending a run from the host
 
@@ -195,4 +215,5 @@ the full response arrives.
 `QueryDeps` injects the side-effect boundaries — `CallModel`, `CallModelSync`,
 `NewID` — so the entire loop can be driven by a scripted provider with no network.
 This is how the harness tests exercise tool execution, message threading, permission
-denial, max-turns, and parallel reads end to end.
+denial, max-turns, and parallel reads end to end. To test an agent of your own, use the
+scripted provider in `corvidtest`: see the [testing guide](testing.md).

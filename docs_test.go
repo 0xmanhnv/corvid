@@ -4,13 +4,16 @@ package corvid_test
 // the tree it describes: every relative link and #anchor resolves, every
 // backticked repository path exists, Go comments only point at docs that exist,
 // and Mermaid diagrams avoid the parser traps that break GitHub's renderer
-// (reserved words used as ids, unquoted labels with brackets in them).
+// (reserved words used as ids, unquoted labels with brackets in them). The
+// complete Go programs in the docs compile, and the README's program is the one
+// in examples/quickstart.
 //
-// They read files only; nothing here needs the network or a Mermaid install.
+// Nothing here needs the network or a Mermaid install.
 
 import (
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -517,4 +520,101 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// goProgram is a fenced Go block that is a complete file (it has a package
+// clause), as opposed to a snippet.
+type goProgram struct {
+	doc  string
+	line int // 1-based line of the package clause
+	src  string
+}
+
+func (p goProgram) isTest() bool { return strings.Contains(p.src, "\"testing\"") }
+
+// goPrograms returns the complete Go files shown in a document, in order.
+func goPrograms(d *mdDoc) []goProgram {
+	var out []goProgram
+	for i := 0; i < len(d.lines); i++ {
+		if strings.TrimSpace(d.lines[i]) != "```go" {
+			continue
+		}
+		start := i + 1
+		for i++; i < len(d.lines) && strings.TrimSpace(d.lines[i]) != "```"; i++ {
+		}
+		src := strings.Join(d.lines[start:i], "\n") + "\n"
+		if strings.HasPrefix(src, "package ") {
+			out = append(out, goProgram{doc: d.path, line: start + 1, src: src})
+		}
+	}
+	return out
+}
+
+// The README's program is examples/quickstart, without that file's first
+// comment line.
+func TestReadmeProgramIsQuickstart(t *testing.T) {
+	root := repoRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "examples", "quickstart", "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, want, _ := strings.Cut(string(b), "\n")
+	progs := goPrograms(loadDocs(t, root)["README.md"])
+	if len(progs) != 1 {
+		t.Fatalf("README.md has %d complete Go programs, want 1", len(progs))
+	}
+	if progs[0].src != want {
+		t.Error("the program in README.md differs from examples/quickstart/main.go; make them equal")
+	}
+}
+
+// Every complete program in the docs passes go vet, which type-checks it. A
+// page that shows a program and its test has both run together.
+func TestDocsProgramsCompile(t *testing.T) {
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go command")
+	}
+	root := repoRoot(t)
+	found := 0
+	for _, d := range loadDocs(t, root) {
+		var mains, tests []goProgram
+		for _, p := range goPrograms(d) {
+			found++
+			if p.isTest() {
+				tests = append(tests, p)
+			} else {
+				mains = append(mains, p)
+			}
+		}
+		if len(tests) > 0 && len(mains) != 1 {
+			t.Errorf("%s:%d: a test needs exactly one program on its page, found %d", d.path, tests[0].line, len(mains))
+			continue
+		}
+		for _, p := range mains {
+			dir := t.TempDir()
+			write := func(name, src string) string {
+				path := filepath.Join(dir, name)
+				if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			args := []string{"vet", write("main.go", p.src)}
+			if len(tests) > 0 {
+				args[0] = "test"
+				for i, tp := range tests {
+					args = append(args, write("doc"+strconv.Itoa(i)+"_test.go", tp.src))
+				}
+			}
+			cmd := exec.Command(gobin, args...)
+			cmd.Dir = root // imports resolve in this module
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%s:%d: go %s: %v\n%s", p.doc, p.line, args[0], err, out)
+			}
+		}
+	}
+	if found == 0 {
+		t.Error("found no complete Go program in the docs; the check is not looking at them")
+	}
 }

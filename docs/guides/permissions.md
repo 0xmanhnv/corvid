@@ -88,8 +88,7 @@ The harness calls `Evaluate` for every tool call inside `execOne`
 `tool_result` (`CodePermissionDenied`) — so a denied call never breaks the
 `tool_use`/`tool_result` pairing the provider requires.
 
-Plan mode (see [the architecture overview](../ARCHITECTURE.md#7-mcp-skills-memory-plan-mode-hooks))
-changes the active mode mid-loop through `QueryInput.PermissionModeFunc`, which the
+[Plan mode](plan-mode.md) changes the active mode mid-loop through `QueryInput.PermissionModeFunc`, which the
 harness reads fresh for each call. A subagent runs in the stricter of its own mode and
 its parent's, and inherits the parent's rules (see the
 [subagents guide](subagents.md)).

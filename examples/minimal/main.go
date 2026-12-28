@@ -1,6 +1,6 @@
 // Example minimal is the smallest useful Corvid agent: a provider, a
 // host-owned system prompt, the default file/shell toolset, and the streaming
-// loop. It is the quickstart from the README, as a runnable program.
+// loop.
 //
 // Run it with a key for your chosen provider:
 //
@@ -53,6 +53,12 @@ func main() {
 			fmt.Print(ev.Text)
 		case harness.KindToolUse:
 			fmt.Printf("\n[tool: %s]\n", ev.ToolUse.Name)
+		case harness.KindResult:
+			// A failed run (a wrong key, a provider that is down) is reported here.
+			if ev.Terminal.Err != nil {
+				fmt.Fprintln(os.Stderr, "error:", ev.Terminal.Err)
+				os.Exit(1)
+			}
 		}
 	}
 	fmt.Println()
