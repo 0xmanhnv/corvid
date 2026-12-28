@@ -711,7 +711,7 @@ func (s *Session) answerInterruptedTail() {
 func (s *Session) answerInterruptedCall(u llm.ContentBlock, effects map[string]transcript.EffectRecord) llm.ContentBlock {
 	switch s.effectClass(u.Name) {
 	case tool.EffectKeyed:
-		rec, ok := effects[tool.OperationKey(u.Name, u.Input)]
+		rec, ok := s.effectOf(u, effects)
 		switch {
 		case ok && rec.Status == transcript.EffectFinished:
 			// Finished: return the recorded result, so the call is not re-run.
@@ -728,6 +728,32 @@ func (s *Session) answerInterruptedCall(u llm.ContentBlock, effects map[string]t
 	default: // retry_safe, undeclared, or unknown tool: today's behaviour.
 		return interruptedResult(u, interruptedCallText)
 	}
+}
+
+// effectOf finds the ledger record of an open call. The ledger keys a call by
+// the input it was dispatched with; the transcript holds what the model wrote.
+// So the input is repaired here as it was there. A permission callback or a
+// hook may have changed it further: then only the call's id is left to go by.
+// Some endpoints use an id twice, so a record found that way proves a start and
+// never a finish.
+func (s *Session) effectOf(u llm.ContentBlock, effects map[string]transcript.EffectRecord) (transcript.EffectRecord, bool) {
+	if rec, ok := effects[tool.OperationKey(u.Name, u.Input)]; ok {
+		return rec, true
+	}
+	if t, ok := s.registry.Get(u.Name); ok {
+		if in, _, err := tool.RepairFor(t, u.Input); err == nil {
+			if rec, ok := effects[tool.OperationKey(u.Name, in)]; ok {
+				return rec, true
+			}
+		}
+	}
+	for _, rec := range effects {
+		if u.ID != "" && rec.ToolUseID == u.ID && rec.Tool == u.Name {
+			rec.Status = transcript.EffectStarted
+			return rec, true
+		}
+	}
+	return transcript.EffectRecord{}, false
 }
 
 // effectClass returns the effect class of the named tool in this session's

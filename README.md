@@ -9,7 +9,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/0xmanhnv/corvid.svg)](https://pkg.go.dev/github.com/0xmanhnv/corvid)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8.svg)](go.mod)
 
 A general-purpose **Agent Harness SDK in Go**. Corvid is the engine that turns a language model into an autonomous agent: a streaming tool-use loop that lets a model read, run, and reason its way through a task while you keep control of the prompt, the tools, and the safety boundary.
 
@@ -17,7 +17,7 @@ You point it at any model (via the **Anthropic** or **OpenAI** wire format — i
 
 **What you get out of the box:** streaming over the Anthropic and OpenAI wire formats, a fail-closed tool system with the standard file/shell toolset, a four-stage permission pipeline, automatic context-window management, lifecycle hooks, subagents, MCP, plan mode, long-term memory, a skill system, background tasks, and multi-agent coordination — all behind one stateful `Session`.
 
-Module path: `github.com/0xmanhnv/corvid` · Go 1.26+ (per [`go.mod`](go.mod); the loop streams through `iter`, added in Go 1.23).
+Module path: `github.com/0xmanhnv/corvid` · Go 1.27+ (per [`go.mod`](go.mod); the loop streams through `iter`, added in Go 1.23).
 
 This is a maintained fork of [Autumn-27/norma](https://github.com/Autumn-27/norma) (v0.4.4). Development happens on `dev`; `main` is the stable line, released as `vX.Y.Z` tags from `v0.5.0` on (the fork's own version line); the `mirror` branch tracks upstream unchanged. See [Acknowledgements](#acknowledgements).
 

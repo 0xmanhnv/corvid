@@ -19,6 +19,28 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Added
 
+- **Finished side effects are not repeated after a resume.** A tool declares an effect class
+  (`tool.Spec.Effect`: `EffectRetrySafe`, `EffectKeyed`, `EffectVerify`, `EffectAsk`). For a
+  keyed tool the harness records each call's start and finish in a ledger beside the
+  transcript. `Session.Resume` then answers an interrupted call that had finished with its
+  recorded result, and one that had only started with a request to verify. A tool that
+  declares nothing behaves as before.
+- **Steering a run while it works.** `Session.Enqueue` adds a message at the next safe point,
+  `Session.FollowUp` holds one until the run would stop, and `Session.StopAfter` ends the run
+  after the current step (`harness.ReasonStopAfter`), keeping what it has. A key drops
+  duplicates. The loop-level type is `harness.SteerQueue`.
+- **Operator constraints.** `agentcore.Options.Constraints` are rules sent in the system
+  prompt of every request, so compaction can neither shorten nor drop them.
+- **Compaction hooks.** `PreCompact` can add context that must survive a compaction and
+  `PostCompact` sees the conversation before and after it.
+- **Images and documents.** `llm.ImageBlock` and `llm.DocumentBlock` carry them to models that
+  can read them; `llm.SupportsVision` says which wire formats do. MCP tool results keep
+  their images and PDFs.
+- **`corvidtest`**, a scripted model for testing an agent offline: the turns it answers with,
+  the requests it received, and a failure at a chosen call.
+- **OpenTelemetry**, as a module of its own (`github.com/0xmanhnv/corvid/otel`), so the core
+  gains no dependency: `otel.New` turns the loop's model and tool spans into OpenTelemetry
+  spans with the GenAI attribute names. It carries no message content.
 - **Calls that are nearly right are read by the schema.** The input check now also accepts a
   parameter written another way (`taskId` or `task-id` for `task_id`, a singular, one letter
   off), an enum value in another case, an empty string for a field that has no empty value,
@@ -50,6 +72,28 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
   and `tool.SchemaError` gives a validation failure's path, keyword and expected value
   without the value. See the
   [embedding guide](docs/guides/embedding.md#a-structured-final-answer).
+
+### Changed
+
+- **Go 1.27.5 and golang.org/x/net v0.64.0** (GO-2026-7038, GO-2026-7049, GO-2026-7051,
+  GO-2026-7052). Building corvid needs Go 1.27.
+- **Subagents asked for in one turn run at the same time**, four at most by default. Results
+  still come back in the order of the calls.
+- **OpenAI Responses keeps a model's reasoning between turns** and sends a stable
+  `prompt_cache_key`, for better answers and more cache hits. `llm.Config.PromptCacheKey`
+  sets the key; `DisableResponsesReasoning` is for an endpoint that rejects the request.
+- **Edit and MultiEdit** replace a file in one step, so a crash cannot leave half of it; when
+  the text to replace is not found they show the nearest match, and Edit shows the change
+  it made.
+
+### Fixed
+
+- A session that replays thinking recovers when the API rejects a thinking block because the
+  conversation before it changed: the request is sent once more without the old thinking.
+  On `api.anthropic.com` the API is asked to drop such a block itself
+  (`llm.Config.ThinkingPrefixOptOut`).
+- MCP: tools past the first page of `tools/list` are found, and a request from the server is
+  no longer taken for the answer to one of ours.
 
 ## v0.5.0 (2026-11-12)
 

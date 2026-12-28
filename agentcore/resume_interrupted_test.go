@@ -19,7 +19,7 @@ import (
 func keyedDeploy() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:   "Deploy",
-		Schema: map[string]any{"type": "object"},
+		Schema: map[string]any{"type": "object", "properties": map[string]any{"env": map[string]any{"type": "string"}}},
 		Effect: tool.EffectKeyed,
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
@@ -67,6 +67,26 @@ func TestResumeReturnsFinishedKeyedResult(t *testing.T) {
 	r := s.Messages()[2].Content[0]
 	if r.ToolUseID != "d1" || r.IsError || r.Content[0].Text != "deployed ok" {
 		t.Fatalf("resumed result = %+v, want the recorded result returned, not re-run", r)
+	}
+}
+
+// The ledger holds the input a call ran with, the transcript the one the model
+// wrote. A call whose input was repaired is still known as finished; one a hook
+// rewrote is known by its id only, which proves that it started.
+func TestResumeFindsACallWhoseInputWasChanged(t *testing.T) {
+	for _, c := range []struct{ name, wrote, ran, want string }{
+		{"repaired", `{"Env":"prod"}`, `{"env":"prod"}`, "deployed ok"},
+		{"rewritten by a hook", `{"env":"prod"}`, `{"env":"staging"}`, "already started"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := transcript.NewStore(t.TempDir())
+			store.NewLedger("sess").FinishEffect(tool.OperationKey("Deploy", json.RawMessage(c.ran)),
+				"Deploy", "d1", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
+			r := resumeWithOpenCall(t, store, c.wrote).Messages()[2].Content[0]
+			if !strings.Contains(r.Content[0].Text, c.want) {
+				t.Fatalf("answer = %q, want %q", r.Content[0].Text, c.want)
+			}
+		})
 	}
 }
 
