@@ -182,6 +182,10 @@ type Spec struct {
 	// answers every shape with a Result rather than an error.
 	RawInput bool
 
+	// InputRules are this tool's own input repairs, on top of the ones every
+	// call gets (see RepairInput): renamed parameters, enum synonyms.
+	InputRules InputRules
+
 	// Output, when set, declares the typed value Run returns in Result.Data
 	// (see DeclareOutput). Call validates and freezes that value and renders
 	// the model-facing Content from it. Optional: tools that build Content
@@ -214,6 +218,9 @@ func (t *builtTool) AcceptsRawInput() bool { return t.spec.RawInput }
 
 // EffectClass reports the tool's declared effect class (see effectClassed).
 func (t *builtTool) EffectClass() EffectClass { return t.spec.Effect }
+
+// InputRules returns the tool's own input repairs (see InputRuler).
+func (t *builtTool) InputRules() InputRules { return t.spec.InputRules }
 
 func (t *builtTool) IsReadOnly(in json.RawMessage) bool {
 	if t.spec.ReadOnly == nil {

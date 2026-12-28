@@ -19,6 +19,12 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Added
 
+- **Calls that are nearly right are read by the schema.** The input check now also accepts a
+  parameter written another way (`taskId` or `task-id` for `task_id`, a singular, one letter
+  off), an enum value in another case, an empty string for a field that has no empty value,
+  and one value where a list is declared, when there is only one way to read it.
+  `Spec.InputRules` adds a tool's own renamed parameters and enum synonyms, and a hook for
+  values only the host can read. `tool.CoerceInput` makes the same repairs.
 - **One child identity per session.** `agentcore.Options.ChildCredential`
   (`harness.QueryInput.ChildCredential`) runs every process a session's tools start
   (Bash, background tasks, Monitor, shell sessions, ripgrep) as its own uid/gid instead

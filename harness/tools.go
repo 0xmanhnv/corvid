@@ -63,11 +63,14 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	// here, where the only possible answer is a generic error. The schema is
 	// still advertised to the model either way — see tool.Spec.RawInput.
 	// Before the check, the common mistypings are repaired by the schema (a
-	// number or a JSON array sent as a string, see tool.CoerceInput); the
+	// number sent as a string, taskId for task_id, see tool.RepairInput); the
 	// repairs travel on the call's context so the host can count them.
 	var coerced []string
 	if !acceptsRawInput(t) {
-		input, coerced = tool.CoerceInput(t.InputSchema(), input)
+		var err error
+		if input, coerced, err = tool.RepairFor(t, input); err != nil {
+			return fail("Error: invalid tool input: "+err.Error(), tool.CodeInvalidInput), nil
+		}
 		if err := tool.ValidateInput(t.InputSchema(), input); err != nil {
 			return fail("Error: invalid tool input: "+err.Error(), tool.CodeInvalidInput), nil
 		}
@@ -297,7 +300,10 @@ func (l *loop) runDeferred(ctx context.Context, pc permission.Context, t tool.Co
 		return l.callDeferred(ctx, pol, t, name, input, tc, nil)
 	}
 	if !acceptsRawInput(t) {
-		input, _ = tool.CoerceInput(t.InputSchema(), input)
+		var err error
+		if input, _, err = tool.RepairFor(t, input); err != nil {
+			return refuse("Error: invalid input for "+name+": "+err.Error(), tool.CodeInvalidInput)
+		}
 	}
 	if err := validate(input); err != nil {
 		return refuse("Error: invalid input for "+name+": "+err.Error(), tool.CodeInvalidInput)

@@ -104,14 +104,48 @@ either reports `killed_by` and `cap` in its result instead of an exit code; see
 
 ## Input handling
 
-Before a tool runs, `harness/tools.go: execOne` **coerces then validates** the model's
-arguments against the schema (`tool.CoerceInput`, `tool.ValidateInput`). Coercion
-repairs common mistypings (a number or a JSON array sent as a string) so a nearly
-right call is not rejected. Validation covers the object type, `required`, the
-primitive type of each property (nested objects and array items included) and
-`enum`: a value outside a declared enum is rejected with the allowed values listed. A
-tool that would rather repair malformed input itself can
-opt out of validation by reporting `RawInput` — the schema is still advertised to the
+Declare parameters in snake_case, with one name for one thing across your tools
+(`query`, not `query` here and `q` there). A model still writes `taskId` now and then,
+so before a tool runs, `harness/tools.go: execOne` **repairs, then validates** the
+arguments against the schema (`tool.RepairInput`, `tool.ValidateInput`). Hooks,
+permission checks and the tool itself see the repaired input.
+
+A repair is made only when the call can be read one way:
+
+| Sent | Declared | Read as |
+|------|----------|---------|
+| `taskId`, `TaskID`, `task-id` | `task_id` | `task_id` |
+| `tag`, `sumary` | `tags`, `summary` | the declared name (plural, or one letter off in five or more) |
+| `"20"`, `"true"`, `"[1,2]"` | integer, boolean, array | the value of that type |
+| `"Dead-End"` | enum `dead_end` | `dead_end` |
+| `""` | a number, boolean, array, object or enum | not sent |
+| `"a"` | array of strings | `["a"]` |
+
+Names are left alone when the declared field was sent too, when two declared names fit,
+and in an object open to other fields (`additionalProperties`). A float is never cut to
+an integer, and `"a, b"` is never split.
+
+A tool adds its own rules with `Spec.InputRules`:
+
+```go
+tool.Build(tool.Spec{
+	Name: "search_notes",
+	InputRules: tool.InputRules{
+		Renames:  map[string]string{"q": "query"},              // an old parameter name
+		Synonyms: map[string]map[string]string{"state": {"finished": "done"}},
+	},
+	// ...
+})
+```
+
+`InputRules.Field` is for values only your host can read, such as an id written as a
+handle; it may refuse the call with an error for the model. The repairs made are on the
+call's context (`tool.InputCoercions`), so a host can count which models need them.
+
+Validation covers the object type, `required`, the primitive type of each property
+(nested objects and array items included) and `enum`: a value outside a declared enum is
+rejected with the allowed values listed. A tool that would rather repair malformed input
+itself can opt out of both by reporting `RawInput`; the schema is still advertised to the
 model.
 
 ## Output is always bounded
