@@ -4,7 +4,7 @@ Notable changes to Corvid, newest first. Releases are tagged `vX.Y.Z` from `v0.5
 on (earlier ones were `v0.4.4-p.N`); the
 entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
-## Unreleased
+## v0.6.0 (2026-12-28)
 
 ### Security
 

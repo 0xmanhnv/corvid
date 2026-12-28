@@ -63,7 +63,7 @@ flowchart LR
 go get github.com/0xmanhnv/corvid@latest
 ```
 
-`@latest` resolves to the newest release, `v0.5.0` — the first tag of the fork's own version line, the point from which the module path is `github.com/0xmanhnv/corvid`. The inherited `v0.4.4*` tags, whose `go.mod` still declares the pre-rename path, are retracted in [`go.mod`](go.mod), so `@latest` skips them and `go list -m -versions` hides them. Pin an exact release with `@v0.5.0` if you prefer.
+`@latest` resolves to the newest release, `v0.6.0`. The fork's own version line starts at `v0.5.0`, the point from which the module path is `github.com/0xmanhnv/corvid`. The inherited `v0.4.4*` tags, whose `go.mod` still declares the pre-rename path, are retracted in [`go.mod`](go.mod), so `@latest` skips them and `go list -m -versions` hides them. Pin an exact release with `@v0.6.0` if you prefer.
 
 ## Quick start
 
