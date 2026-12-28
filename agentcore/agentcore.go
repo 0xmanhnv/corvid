@@ -191,7 +191,8 @@ type Options struct {
 	AskUser tool.AskUserFunc
 
 	// SystemReminderFunc, when set, is called before each Prompt and its return
-	// value is included in the <system-reminder> prepended to the conversation.
+	// value is included in the <system-reminder> the conversation carries. A text
+	// that changed is added again; the earlier one stays where it was.
 	// The SDK always injects today's date into the reminder regardless of whether
 	// this is set. Return "" to include only the date.
 	SystemReminderFunc func() string
@@ -738,12 +739,12 @@ func (s *Session) answerInterruptedCall(u llm.ContentBlock, effects map[string]t
 // Some endpoints use an id twice, so a record found that way proves a start and
 // never a finish.
 func (s *Session) effectOf(u llm.ContentBlock, effects map[string]transcript.EffectRecord) (transcript.EffectRecord, bool) {
-	if rec, ok := effects[tool.OperationKey(u.Name, u.Input)]; ok {
+	if rec, ok := effects[tool.OperationKey(u.ID, u.Name, u.Input)]; ok {
 		return rec, true
 	}
 	if t, ok := s.registry.Get(u.Name); ok {
 		if in, _, err := tool.RepairFor(t, u.Input); err == nil {
-			if rec, ok := effects[tool.OperationKey(u.Name, in)]; ok {
+			if rec, ok := effects[tool.OperationKey(u.ID, u.Name, in)]; ok {
 				return rec, true
 			}
 		}

@@ -30,15 +30,20 @@ type anthropicReq struct {
 	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
 	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
 	Stream        bool                   `json:"stream"`
-	// PrefixMismatchBehavior, when "drop_block", tells the API to drop a replayed
-	// thinking block whose preceding content changed rather than reject the turn.
-	// Sent only with the thinking-binding beta header; see thinkingPrefixOptOut.
-	PrefixMismatchBehavior string `json:"prefix_mismatch_behavior,omitempty"`
 }
 
 // anthropicThinking is the "thinking":{"type":"enabled"|"disabled"} switch.
 type anthropicThinking struct {
-	Type string `json:"type"`
+	Type         string                 `json:"type"`
+	BlockBinding *anthropicBlockBinding `json:"block_binding,omitempty"`
+}
+
+// anthropicBlockBinding, with "drop_block", tells the API to drop a replayed
+// thinking block whose preceding content changed rather than reject the turn. It
+// goes with adaptive thinking only, and only with the thinking-binding beta
+// header (see sendsPrefixOptOut): the API rejects it otherwise.
+type anthropicBlockBinding struct {
+	PrefixMismatchBehavior string `json:"prefix_mismatch_behavior"`
 }
 
 // anthropicOutputConfig carries the reasoning strength via
@@ -113,9 +118,9 @@ func (p *anthropicProvider) buildBodyFiltered(req CompletionRequest, stream, dro
 	// Proactive opt-out: when thinking is on and the endpoint accepts the beta,
 	// ask the API to drop a stale replayed block itself. Not sent on the fallback
 	// re-send (replay already off, nothing to drop). The matching beta header is
-	// set by send; the two must go out together, both gated on thinkingPrefixOptOut.
-	if replay && p.cfg.thinkingPrefixOptOut() {
-		body.PrefixMismatchBehavior = "drop_block"
+	// set by send; the two must go out together, both gated on sendsPrefixOptOut.
+	if replay && p.sendsPrefixOptOut(req) {
+		body.Thinking.BlockBinding = &anthropicBlockBinding{PrefixMismatchBehavior: "drop_block"}
 	}
 	return json.Marshal(body)
 }
@@ -315,7 +320,7 @@ func (p *anthropicProvider) post(ctx context.Context, req CompletionRequest, str
 	if stream {
 		accept = "text/event-stream"
 	}
-	optOut := p.cfg.thinkingEnabled(req) && p.cfg.thinkingPrefixOptOut()
+	optOut := p.sendsPrefixOptOut(req)
 	body, err := p.buildBodyFiltered(req, stream, false)
 	if err != nil {
 		return nil, err
@@ -329,6 +334,11 @@ func (p *anthropicProvider) post(ctx context.Context, req CompletionRequest, str
 		return nil, err // keep the original 400 if the rebuild fails
 	}
 	return p.send(ctx, retry, accept, false)
+}
+
+// sendsPrefixOptOut reports whether req carries the thinking-binding opt-out.
+func (p *anthropicProvider) sendsPrefixOptOut(req CompletionRequest) bool {
+	return p.cfg.thinkingField(req) == "adaptive" && p.cfg.thinkingPrefixOptOut()
 }
 
 // send posts one encoded body with the Anthropic headers, adding the
@@ -365,6 +375,7 @@ var preservedThinkingMarkers = []string{
 	"was modified",
 	"has changed",
 	"bound to a different conversation",
+	"block_binding", // the opt-out itself was refused: go on without it
 }
 
 // isPreservedThinkingError reports whether err is the preserved-thinking 400 and

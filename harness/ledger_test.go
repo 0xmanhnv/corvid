@@ -56,7 +56,7 @@ func TestLoopWritesLedgerForKeyedTool(t *testing.T) {
 	}
 	drain(t, in, QueryDeps{CallModel: m.call})
 
-	wantKey := tool.OperationKey("Deploy", json.RawMessage(`{"env":"prod"}`))
+	wantKey := tool.OperationKey("c1", "Deploy", json.RawMessage(`{"env":"prod"}`))
 	if len(led.started) != 1 || led.started[0] != wantKey {
 		t.Fatalf("started=%v, want one start for %s", led.started, wantKey)
 	}

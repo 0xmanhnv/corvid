@@ -30,20 +30,22 @@ type QueryInput struct {
 	// (ParentRun), so that a rule holds for them too.
 	Constraints string
 	Messages    []llm.Message // conversation including the latest user turn
-	// SystemReminder, when non-empty, is appended as a text block to the last
-	// user message of every model request, like WorkingFrame (and before it).
-	// It is not stored in conversation history — the host builds it fresh per
-	// Prompt call so it never accumulates across turns. It sits at the end, and
-	// not in front of the conversation, because a prompt cache matches the
-	// request from its first byte: a reminder that changed (a new date) ahead
-	// of the first message would make every request pay for the whole history.
+	// SystemReminder, when non-empty, is kept in the model's view: the loop adds
+	// it to the conversation, as a user message, before a request whose view does
+	// not hold that exact text (the first one, after a compaction, or when the
+	// host's text changed), and leaves it where it is. A reminder that moved with
+	// the latest message would change an earlier message at every step, and newer
+	// Claude models refuse the thinking that came after a changed message.
 	SystemReminder string
 	// WorkingFrame, when non-nil, is called before every model call; a non-empty
 	// result is appended as a text block to the last user message of that
 	// request only. It never enters the conversation history, so no compaction
 	// strategy can drop it and it is always current (the host rebuilds it from
 	// its own state: goal, scope, open work, what was already tried). Placing it
-	// at the end keeps the cached prompt prefix intact.
+	// at the end keeps the cached prompt prefix intact. The price: on Claude models
+	// that check it, thinking from earlier steps is lost, since the message that
+	// held the last frame has changed. State that seldom changes is better sent
+	// once, with SystemReminder or Steer.
 	WorkingFrame func(ctx context.Context) string
 	// Tracer, when non-nil, receives a span for every model call and tool call.
 	Tracer Tracer
@@ -1274,19 +1276,47 @@ func (l *loop) requestMessages() []llm.Message {
 	return llm.MessagesForAPI(l.messages)
 }
 
+// keepReminderInView adds the system reminder to the history when the latest
+// reminder the next request would hold is not it. Reminders are told from other
+// text by their first two lines, which stay the same when the rest changes.
+func (l *loop) keepReminderInView() {
+	want := l.in.SystemReminder
+	if want == "" {
+		return
+	}
+	lead := want
+	if parts := strings.SplitAfterN(want, "\n", 3); len(parts) == 3 {
+		lead = parts[0] + parts[1]
+	}
+	view := l.requestMessages()
+	for i := len(view) - 1; i >= 0; i-- {
+		if view[i].Role != llm.RoleUser {
+			continue
+		}
+		for k := len(view[i].Content) - 1; k >= 0; k-- {
+			if b := view[i].Content[k]; b.Type == llm.BlockText && strings.HasPrefix(b.Text, lead) {
+				if b.Text == want {
+					return
+				}
+				i = 0 // an older text: say the new one
+				break
+			}
+		}
+	}
+	msg := llm.UserText(want)
+	l.messages = append(l.messages, msg)
+	l.record(msg, llm.Usage{})
+}
+
 func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {
 	l.maybeInjectTodoReminder()
+	l.keepReminderInView()
 	msgs := l.requestMessages()
-	// The reminder and the working frame ride at the very end of the request,
-	// each as one text block of the last user message, and are counted as the
-	// volatile tail: the cache breakpoint goes before them, so everything the
-	// next request sends again is read back, and neither ever sits in front of
-	// content that is.
+	// The working frame rides at the very end of the request, as one text block of
+	// the last user message, and is counted as the volatile tail: the cache
+	// breakpoint goes before it, so everything the next request sends again is
+	// read back, and it never sits in front of content that is.
 	volatile := 0
-	if l.in.SystemReminder != "" {
-		msgs = withTrailingText(msgs, l.in.SystemReminder)
-		volatile++
-	}
 	if l.in.WorkingFrame != nil {
 		if frame := l.in.WorkingFrame(l.ctx); frame != "" {
 			msgs = withTrailingText(msgs, frame)
@@ -1530,7 +1560,7 @@ func jsonValid(s string) bool {
 
 // withTrailingText appends frame as a text block to the request's last user
 // message, copying so the loop's history is never touched. With no trailing user
-// message it adds one. It carries the system reminder and the working frame.
+// message it adds one. It carries the working frame.
 func withTrailingText(msgs []llm.Message, frame string) []llm.Message {
 	if frame == "" {
 		return msgs

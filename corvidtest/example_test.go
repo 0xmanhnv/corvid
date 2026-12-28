@@ -98,8 +98,8 @@ func TestScriptedDrivesAgentRun(t *testing.T) {
 	if p.Calls() != 2 {
 		t.Fatalf("model calls=%d", p.Calls())
 	}
-	// The conversation: user, assistant(tool_use), user(tool_result), assistant(text).
-	if n := len(s.Messages()); n != 4 {
+	// The conversation: user, user(date reminder), assistant(tool_use), user(tool_result), assistant(text).
+	if n := len(s.Messages()); n != 5 {
 		t.Fatalf("messages=%d", n)
 	}
 	// The second request the loop sent must carry the echoed tool result.

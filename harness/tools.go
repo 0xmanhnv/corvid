@@ -153,7 +153,7 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	// the harness, not the model (tool.OperationKey).
 	var effKey string
 	if l.in.Ledger != nil && tool.EffectClassOf(t) == tool.EffectKeyed {
-		effKey = tool.OperationKey(name, input)
+		effKey = tool.OperationKey(use.ID, name, input)
 		l.in.Ledger.StartEffect(effKey, name, use.ID)
 	}
 	// toolCtx carries the run's MaxDuration deadline, so a tool that overruns the

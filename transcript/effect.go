@@ -143,8 +143,9 @@ func (s *Store) appendEffect(path string, rec EffectRecord) error {
 }
 
 // LoadEffects reads a session's effect ledger and folds it to the latest state
-// per operation key: a finished record supersedes a start record for the same
-// key. A missing file yields an empty map and no error. A torn final line (a
+// per operation key. Records are in the order they were written, a start before
+// its call is dispatched, so a start after a finish is a new call under an id
+// the endpoint used twice, and it has not finished. A missing file yields an empty map and no error. A torn final line (a
 // crash mid-write) is skipped, so the rest of the ledger still loads.
 func (s *Store) LoadEffects(sessionID string) (map[string]EffectRecord, error) {
 	f, err := os.Open(s.EffectPath(sessionID))
@@ -166,10 +167,6 @@ func (s *Store) LoadEffects(sessionID string) (map[string]EffectRecord, error) {
 		var rec EffectRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			continue // torn or corrupt line: skip, keep the rest
-		}
-		// A finished record wins; a later start never downgrades a finish.
-		if prev, ok := out[rec.Key]; ok && prev.Status == EffectFinished && rec.Status != EffectFinished {
-			continue
 		}
 		out[rec.Key] = rec
 	}

@@ -60,7 +60,7 @@ func TestResumeReturnsFinishedKeyedResult(t *testing.T) {
 	store := transcript.NewStore(t.TempDir())
 	input := `{"env":"prod"}`
 	store.NewLedger("sess").FinishEffect(
-		tool.OperationKey("Deploy", json.RawMessage(input)),
+		tool.OperationKey("d1", "Deploy", json.RawMessage(input)),
 		"Deploy", "d1", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
 
 	s := resumeWithOpenCall(t, store, input)
@@ -80,7 +80,7 @@ func TestResumeFindsACallWhoseInputWasChanged(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := transcript.NewStore(t.TempDir())
-			store.NewLedger("sess").FinishEffect(tool.OperationKey("Deploy", json.RawMessage(c.ran)),
+			store.NewLedger("sess").FinishEffect(tool.OperationKey("d1", "Deploy", json.RawMessage(c.ran)),
 				"Deploy", "d1", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
 			r := resumeWithOpenCall(t, store, c.wrote).Messages()[2].Content[0]
 			if !strings.Contains(r.Content[0].Text, c.want) {
@@ -90,12 +90,26 @@ func TestResumeFindsACallWhoseInputWasChanged(t *testing.T) {
 	}
 }
 
+// The same request made twice is two operations: the first one's result is never
+// given as the answer to the second, cut off in the middle.
+func TestResumeDoesNotAnswerWithAnEarlierEqualCall(t *testing.T) {
+	store := transcript.NewStore(t.TempDir())
+	input := json.RawMessage(`{"env":"prod"}`)
+	l := store.NewLedger("sess")
+	l.FinishEffect(tool.OperationKey("d0", "Deploy", input), "Deploy", "d0", []llm.ContentBlock{llm.TextBlock("deployed ok")}, false, "")
+	l.StartEffect(tool.OperationKey("d1", "Deploy", input), "Deploy", "d1")
+	r := resumeWithOpenCall(t, store, string(input)).Messages()[2].Content[0]
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "already started") {
+		t.Fatalf("answer = %+v, want one that asks to verify", r)
+	}
+}
+
 // A keyed call the ledger saw start but not finish is surfaced as already
 // started — verify, not blindly retried.
 func TestResumeFlagsStartedKeyedCall(t *testing.T) {
 	store := transcript.NewStore(t.TempDir())
 	input := `{"env":"prod"}`
-	store.NewLedger("sess").StartEffect(tool.OperationKey("Deploy", json.RawMessage(input)), "Deploy", "d1")
+	store.NewLedger("sess").StartEffect(tool.OperationKey("d1", "Deploy", json.RawMessage(input)), "Deploy", "d1")
 
 	s := resumeWithOpenCall(t, store, input)
 	r := s.Messages()[2].Content[0]
@@ -251,8 +265,8 @@ func TestResumeKeepsAnInterruptedToolCall(t *testing.T) {
 	if err := again.Resume("sess"); err != nil {
 		t.Fatal(err)
 	}
-	if got := again.Messages(); len(got) != 5 || got[2].Content[0].ToolUseID != "d1" {
-		t.Fatalf("second resume = %d messages, want 5 with the synthetic result third: %+v", len(got), got)
+	if got := again.Messages(); len(got) != 6 || got[2].Content[0].ToolUseID != "d1" {
+		t.Fatalf("second resume = %d messages, want 6 (one is the date reminder) with the synthetic result third: %+v", len(got), got)
 	}
 }
 
@@ -292,7 +306,7 @@ func TestResumeSurvivesATornFinalLine(t *testing.T) {
 	if err := again.Resume("sess"); err != nil {
 		t.Fatalf("second resume: %v", err)
 	}
-	if len(again.Messages()) != 4 {
-		t.Fatalf("second resume loaded %d messages, want 4", len(again.Messages()))
+	if len(again.Messages()) != 5 { // one is the date reminder
+		t.Fatalf("second resume loaded %d messages, want 5", len(again.Messages()))
 	}
 }

@@ -128,6 +128,8 @@ func TestIsPreservedThinkingError(t *testing.T) {
 	}{
 		{"prefix mismatch", mk(CodeInvalidRequest, "anthropic: status 400: the content before the thinking block does not match the required prefix"), true},
 		{"expected thinking", mk(CodeInvalidRequest, "anthropic: status 400: expected `thinking` block; the preceding content was modified"), true},
+		{"as documented", mk(CodeInvalidRequest, "anthropic: status 400: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."), true},
+		{"opt-out refused", mk(CodeInvalidRequest, "anthropic: status 400: thinking.adaptive.block_binding: Extra inputs are not permitted"), true},
 		{"thinking but no marker", mk(CodeInvalidRequest, "anthropic: status 400: thinking is not supported for this model"), false},
 		{"marker but no thinking", mk(CodeInvalidRequest, "anthropic: status 400: the system prefix does not match"), false},
 		{"overflow with prefix word", mk(CodeContextOverflow, "anthropic: status 400: prompt is too long and the thinking prefix does not match"), false},
@@ -147,7 +149,7 @@ func TestIsPreservedThinkingError(t *testing.T) {
 // trusted for the beta: off by default against a third-party base URL, on when
 // ThinkingPrefixOptOut is set.
 func TestAnthropicThinkingPrefixOptOut(t *testing.T) {
-	run := func(optOut bool) (beta string, body string) {
+	run := func(thinking string, optOut bool) (beta string, body string) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			beta = r.Header.Get("anthropic-beta")
 			body, _ = readAllString(r)
@@ -155,7 +157,7 @@ func TestAnthropicThinkingPrefixOptOut(t *testing.T) {
 		}))
 		defer srv.Close()
 		p, _ := NewProvider(Config{Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "m",
-			ThinkingType: "enabled", ThinkingPrefixOptOut: optOut, RetryInterval: time.Millisecond})
+			ThinkingType: thinking, ThinkingPrefixOptOut: optOut, RetryInterval: time.Millisecond})
 		if text, err := collectAnthropicStream(p, CompletionRequest{Messages: thinkingHistory()}); err != nil || text != "ok" {
 			t.Fatalf("text=%q err=%v", text, err)
 		}
@@ -163,12 +165,17 @@ func TestAnthropicThinkingPrefixOptOut(t *testing.T) {
 	}
 
 	// Default (untrusted base URL, not configured): no opt-out.
-	if beta, body := run(false); beta != "" || strings.Contains(body, "prefix_mismatch_behavior") {
+	if beta, body := run("adaptive", false); beta != "" || strings.Contains(body, "prefix_mismatch_behavior") {
 		t.Fatalf("opt-out leaked to an untrusted endpoint: beta=%q body=%s", beta, body)
 	}
 	// Explicitly enabled: both the header and the field go out together.
-	if beta, body := run(true); beta != thinkingBindingBeta || !strings.Contains(body, `"prefix_mismatch_behavior":"drop_block"`) {
+	if beta, body := run("adaptive", true); beta != thinkingBindingBeta ||
+		!strings.Contains(body, `"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`) {
 		t.Fatalf("opt-out not sent when configured: beta=%q body=%s", beta, body)
+	}
+	// The API takes it with adaptive thinking only.
+	if beta, body := run("enabled", true); beta != "" || strings.Contains(body, "block_binding") {
+		t.Fatalf("opt-out sent without adaptive thinking: beta=%q body=%s", beta, body)
 	}
 }
 

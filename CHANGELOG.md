@@ -23,7 +23,8 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
   (`tool.Spec.Effect`: `EffectRetrySafe`, `EffectKeyed`, `EffectVerify`, `EffectAsk`). For a
   keyed tool the harness records each call's start and finish in a ledger beside the
   transcript. `Session.Resume` then answers an interrupted call that had finished with its
-  recorded result, and one that had only started with a request to verify. A tool that
+  recorded result, and one that had only started with a request to verify. Two calls with
+  the same input are two operations. A tool that
   declares nothing behaves as before.
 - **Steering a run while it works.** `Session.Enqueue` adds a message at the next safe point,
   `Session.FollowUp` holds one until the run would stop, and `Session.StopAfter` ends the run
@@ -76,6 +77,10 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Changed
 
+- **The date reminder is part of the conversation.** It is added once as a user message, and
+  again only when its text changes or a compaction drops it. Before, it moved with the
+  latest message, so an earlier message changed at every step and newer Claude models lost
+  the thinking that followed. `Session.Messages` and the transcript now hold it.
 - **Go 1.27.5 and golang.org/x/net v0.64.0** (GO-2026-7038, GO-2026-7049, GO-2026-7051,
   GO-2026-7052). Building corvid needs Go 1.27.
 - **Subagents asked for in one turn run at the same time**, four at most by default. Results

@@ -29,14 +29,17 @@ func TestLedgerFoldsToLatestPerKey(t *testing.T) {
 	}
 }
 
-func TestLedgerFinishIsNotDowngradedByALaterStart(t *testing.T) {
+// An endpoint may use a call id twice. The second call's start is the latest
+// word: the first one's result must not pass for its own.
+func TestLedgerStartAfterFinishIsANewCall(t *testing.T) {
 	store := NewStore(t.TempDir())
 	l := store.NewLedger("sess")
+	l.StartEffect("k", "T", "u")
 	l.FinishEffect("k", "T", "u", []llm.ContentBlock{llm.TextBlock("done")}, false, "")
-	l.StartEffect("k", "T", "u") // out-of-order start must not hide the finish
+	l.StartEffect("k", "T", "u")
 	effects, _ := store.LoadEffects("sess")
-	if effects["k"].Status != EffectFinished {
-		t.Fatalf("k = %+v, want the finish to stand", effects["k"])
+	if effects["k"].Status != EffectStarted {
+		t.Fatalf("k = %+v, want started", effects["k"])
 	}
 }
 

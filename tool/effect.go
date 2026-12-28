@@ -51,19 +51,20 @@ func EffectClassOf(t CoreTool) EffectClass {
 	return ""
 }
 
-// OperationKey derives the stable operation key of a tool call from the tool
-// name and its canonicalized input. The harness — not the model — computes it,
-// so the key depends only on what the tool was asked to do.
+// OperationKey derives the stable operation key of one tool call from the call's
+// id, the tool name and the canonicalized input. The harness computes it, not the
+// model. The id is part of it because the same request made twice may be meant
+// twice (two equal payments): the end of the first proves nothing about the second.
 //
 // Canonicalization: the input is parsed as JSON and re-serialized, which sorts
 // every object's keys (recursively), drops insignificant whitespace, and
-// normalizes number and string encodings. Array order is preserved — it is
-// significant. Input that is not valid JSON is keyed by its raw bytes. The key
-// is sha256(name + 0x00 + canonical-input), hex-encoded, so two calls that ask
-// for the same operation with differently-formatted-but-equal arguments share a
-// key, and different operations do not collide.
-func OperationKey(name string, input json.RawMessage) string {
+// normalizes number and string encodings. Array order is preserved: it is
+// significant. Input that is not valid JSON is keyed by its raw bytes. The key is
+// the hex sha256 of the three parts, separated by a zero byte.
+func OperationKey(toolUseID, name string, input json.RawMessage) string {
 	h := sha256.New()
+	h.Write([]byte(toolUseID))
+	h.Write([]byte{0})
 	h.Write([]byte(name))
 	h.Write([]byte{0})
 	h.Write(canonicalInput(input))

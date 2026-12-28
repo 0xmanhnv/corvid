@@ -11,25 +11,28 @@ import (
 func TestOperationKeyCanonicalizesInput(t *testing.T) {
 	// The same operation written with its object keys in a different order, and
 	// with different whitespace, must share a key.
-	a := OperationKey("Deploy", json.RawMessage(`{"env":"prod","service":"api"}`))
-	b := OperationKey("Deploy", json.RawMessage(`{ "service":"api",  "env":"prod" }`))
+	a := OperationKey("u1", "Deploy", json.RawMessage(`{"env":"prod","service":"api"}`))
+	b := OperationKey("u1", "Deploy", json.RawMessage(`{ "service":"api",  "env":"prod" }`))
 	if a != b {
 		t.Fatalf("key order / whitespace changed the key: %s vs %s", a, b)
 	}
 	// A different value is a different operation.
-	if c := OperationKey("Deploy", json.RawMessage(`{"env":"staging","service":"api"}`)); c == a {
+	if c := OperationKey("u1", "Deploy", json.RawMessage(`{"env":"staging","service":"api"}`)); c == a {
 		t.Fatal("different input produced the same key")
 	}
 	// A different tool with the same input is a different operation.
-	if c := OperationKey("Rollback", json.RawMessage(`{"env":"prod","service":"api"}`)); c == a {
+	if c := OperationKey("u1", "Rollback", json.RawMessage(`{"env":"prod","service":"api"}`)); c == a {
 		t.Fatal("different tool produced the same key")
 	}
 	// Array order is significant.
-	if OperationKey("X", json.RawMessage(`{"a":[1,2]}`)) == OperationKey("X", json.RawMessage(`{"a":[2,1]}`)) {
+	if OperationKey("u2", "Deploy", json.RawMessage(`{"env":"prod","service":"api"}`)) == a {
+		t.Fatal("a second call with the same input shares the first one's key")
+	}
+	if OperationKey("u1", "X", json.RawMessage(`{"a":[1,2]}`)) == OperationKey("u1", "X", json.RawMessage(`{"a":[2,1]}`)) {
 		t.Fatal("array order should change the key")
 	}
 	// Non-JSON input is keyed by its raw bytes without panicking.
-	if OperationKey("X", json.RawMessage(`not json`)) == OperationKey("X", json.RawMessage(`also not`)) {
+	if OperationKey("u1", "X", json.RawMessage(`not json`)) == OperationKey("u1", "X", json.RawMessage(`also not`)) {
 		t.Fatal("distinct non-JSON inputs collided")
 	}
 }
