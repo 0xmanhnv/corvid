@@ -30,7 +30,8 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
   after the current step (`harness.ReasonStopAfter`), keeping what it has. A key drops
   duplicates. The loop-level type is `harness.SteerQueue`.
 - **Operator constraints.** `agentcore.Options.Constraints` are rules sent in the system
-  prompt of every request, so compaction can neither shorten nor drop them.
+  prompt of every request, so compaction can neither shorten nor drop them. Subagents get
+  them too, ahead of their own prompt.
 - **Compaction hooks.** `PreCompact` can add context that must survive a compaction and
   `PostCompact` sees the conversation before and after it.
 - **Images and documents.** `llm.ImageBlock` and `llm.DocumentBlock` carry them to models that
@@ -92,6 +93,8 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
   conversation before it changed: the request is sent once more without the old thinking.
   On `api.anthropic.com` the API is asked to drop such a block itself
   (`llm.Config.ThinkingPrefixOptOut`).
+- Images and documents count towards the context size. They counted as nothing, so a
+  conversation full of them could overflow before it was compacted.
 - MCP: tools past the first page of `tools/list` are found, and a request from the server is
   no longer taken for the answer to one of ours.
 

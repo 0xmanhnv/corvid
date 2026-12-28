@@ -25,7 +25,11 @@ type QueryInput struct {
 	// cache lifetime, thinking mode and reasoning effort. They are per session;
 	// changing one between two runs of a conversation invalidates its cache.
 	ModelSettings llm.ModelSettings
-	Messages      []llm.Message // conversation including the latest user turn
+	// Constraints is the operator-constraints segment that System already
+	// carries. The loop only hands it to the agents the run's tools start
+	// (ParentRun), so that a rule holds for them too.
+	Constraints string
+	Messages    []llm.Message // conversation including the latest user turn
 	// SystemReminder, when non-empty, is appended as a text block to the last
 	// user message of every model request, like WorkingFrame (and before it).
 	// It is not stored in conversation history — the host builds it fresh per

@@ -215,7 +215,7 @@ func (c ChildSummary) SubagentUsage() llm.Usage { return c.Usage }
 // When it is started from a tool call, the child inherits the calling run's
 // safety settings and plumbing (harness.ParentRun): its deny and allow rules,
 // BashEnv, child credential, tool-output spill settings and store, tracer, OnToolResult,
-// RewriteToolResult and Settlement. Its
+// RewriteToolResult and Settlement, and the operator constraints, which go ahead of its prompt. Its
 // permission mode is the stricter of the parent's and the definition's, so a
 // child never runs with fewer restrictions than its parent.
 func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, workDir string) (string, ChildSummary, error) {
@@ -267,6 +267,10 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		in.RewriteToolResult = p.RewriteToolResult
 		in.Settlement = p.Settlement
 		in.Policy = p.Policy
+		if p.Constraints != "" {
+			in.System = append([]string{p.Constraints}, def.Prompt...)
+			in.Constraints = p.Constraints
+		}
 		if p.Budget != nil {
 			in.Budget = p.Budget
 		}

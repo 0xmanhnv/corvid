@@ -173,3 +173,19 @@ func TestCountUsesMessagesForAPI(t *testing.T) {
 		t.Fatalf("count should ignore pre-boundary history: got %d, want 1", got)
 	}
 }
+
+// Binary blocks count too, also inside a tool result; a large document counts
+// for more than a small one.
+func TestEstimateTokensCountsMedia(t *testing.T) {
+	est := func(b llm.ContentBlock) int {
+		return EstimateTokens([]llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{b}}})
+	}
+	img := llm.ImageBlock("image/png", strings.Repeat("A", 400_000))
+	small, large := est(llm.DocumentBlock("application/pdf", "AAAA")), est(llm.DocumentBlock("application/pdf", strings.Repeat("A", 3_200_000)))
+	if est(img) != 2000 || small != 2000 || large != 100_000 {
+		t.Fatalf("image %d, small document %d, large document %d", est(img), small, large)
+	}
+	if got := est(llm.ContentBlock{Type: llm.BlockToolResult, Content: []llm.ContentBlock{img}}); got != 2000 {
+		t.Fatalf("image in a tool result = %d", got)
+	}
+}

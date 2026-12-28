@@ -40,7 +40,8 @@ type Options struct {
 	// every request, ahead of the message history, and are never part of that
 	// history — so compaction can neither summarize nor elide them. This is the
 	// one channel for rules that must survive a context compaction word for word
-	// (an operator's "never do X"); the model sees it on every turn. Empty adds
+	// (an operator's "never do X"); the model sees it on every turn, and so does
+	// every subagent the session starts. Empty adds
 	// nothing and leaves the prompt bytes unchanged.
 	Constraints []string
 	// ModelSettings are the session's prompt-cache lifetime, thinking mode and
@@ -941,6 +942,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		System:             system,
 		DynamicBoundary:    boundary,
 		ModelSettings:      s.opts.ModelSettings,
+		Constraints:        renderConstraints(s.opts.Constraints),
 		Messages:           s.messages,
 		SystemReminder:     buildSystemReminder(reminderExtra),
 		WorkingFrame:       s.opts.WorkingFrame,

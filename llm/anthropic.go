@@ -364,6 +364,7 @@ var preservedThinkingMarkers = []string{
 	"unchanged",
 	"was modified",
 	"has changed",
+	"bound to a different conversation",
 }
 
 // isPreservedThinkingError reports whether err is the preserved-thinking 400 and
