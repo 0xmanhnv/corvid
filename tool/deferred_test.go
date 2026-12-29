@@ -72,11 +72,11 @@ func TestSearchExtraTools(t *testing.T) {
 	if !strings.Contains(r.Content[0].Text, "## echo") {
 		t.Fatalf("keyword search failed:\n%s", r.Content[0].Text)
 	}
-	// non-deferred name → not found (registry has it but it is not in deferred list)
+	// non-deferred name → no schema: it is in the tool list already
 	reg2 := NewRegistry(echoTool())
 	search2 := NewSearchExtraTools(reg2, []string{"other"})
 	r, _ = search2.Call(context.Background(), json.RawMessage(`{"query":"select:echo"}`), nil)
-	if !strings.Contains(r.Content[0].Text, "No matching") {
+	if txt := r.Content[0].Text; strings.Contains(txt, "params schema") || !strings.Contains(txt, "already in your tool list") {
 		t.Fatalf("non-deferred should not surface:\n%s", r.Content[0].Text)
 	}
 }

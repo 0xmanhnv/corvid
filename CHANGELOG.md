@@ -19,6 +19,13 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Added
 
+- **Tool search ranks its matches.** A keyword search no longer needs every word to match:
+  matches are ordered by how rare the matching words are and where they stand, the best five
+  come with their schema and up to ten more by name. A tool that is already in the tool list
+  is said to be. `agentcore.Options.ToolSources` (`tool.NewSearchExtraToolsFor`) lets the host
+  report sources of tools that are down or switched off: a search that touches one retries it
+  when it can be and says why it is unavailable, so a failed connection is not taken for a
+  missing tool.
 - **Calls that are nearly right are read by the schema.** The input check now also accepts a
   parameter written another way (`taskId` or `task-id` for `task_id`, a singular, one letter
   off), an enum value in another case, an empty string for a field that has no empty value,

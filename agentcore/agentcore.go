@@ -71,6 +71,10 @@ type Options struct {
 	// after discovery via SearchExtraTools. When non-empty the SDK auto-adds those
 	// two access tools. Empty = classic behavior (all tool schemas sent).
 	DeferredTools []string
+	// ToolSources reports the outside sources of tools (MCP servers) that are
+	// unavailable now; SearchExtraTools names those a search touched. Read at
+	// every search. Nil: nothing is reported.
+	ToolSources func() []tool.ToolSource
 	// UnlockSet gates which deferred tools are currently callable via
 	// ExecuteExtraTool. Nil + non-empty DeferredTools → the SDK seeds one with all
 	// DeferredTools unlocked. Hosts doing skill-gated disclosure pass their own set
@@ -477,7 +481,7 @@ func NewSession(opts Options) *Session {
 		if s.unlock == nil {
 			s.unlock = tool.NewUnlockSet(opts.DeferredTools...)
 		}
-		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
+		s.registry.Add(tool.NewSearchExtraToolsFor(s.registry, opts.DeferredTools, opts.ToolSources))
 		s.registry.Add(tool.NewExecuteExtraToolFor(s.registry, s.unlock, opts.DeferredTools))
 	}
 	if opts.Transcript != nil {
