@@ -60,7 +60,8 @@ type WebSearchConfig struct {
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
-	// SearXNGURL is the address of a SearXNG instance with JSON output allowed.
+	// SearXNGURL is the address of your own SearXNG with JSON output allowed. It
+	// is reached directly, never through Proxy.
 	SearXNGURL string
 	// GitHubToken is optional: it raises GitHub's limit in "all".
 	GitHubToken string
@@ -150,7 +151,7 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 		}
 		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
 	case "searxng":
-		return newSearXNG(cfg.SearXNGURL, client)
+		return newSearXNG(cfg)
 	case "all":
 		return newMultiProvider(cfg, client)
 	default:

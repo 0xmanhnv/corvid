@@ -73,7 +73,7 @@ func newMultiProvider(cfg WebSearchConfig, client *http.Client) (*multiProvider,
 		add(1, &tavilyProvider{apiKey: k, client: client, endpoint: tavilyEndpoint})
 	}
 	if strings.TrimSpace(cfg.SearXNGURL) != "" {
-		p, err := newSearXNG(cfg.SearXNGURL, client)
+		p, err := newSearXNG(cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -309,12 +309,14 @@ type searxngProvider struct {
 	endpoint string
 }
 
-func newSearXNG(base string, client *http.Client) (*searxngProvider, error) {
-	u, err := url.Parse(strings.TrimSpace(base))
+func newSearXNG(cfg WebSearchConfig) (*searxngProvider, error) {
+	u, err := url.Parse(strings.TrimSpace(cfg.SearXNGURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, errors.New("web_search: the SearXNG address must be an http(s) URL")
 	}
 	u.RawQuery, u.Fragment = "", ""
+	client := newFetchClient(WebFetchConfig{CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS})
+	client.CheckRedirect = credentialRedirect
 	return &searxngProvider{client: client, endpoint: strings.TrimSuffix(strings.TrimSuffix(u.String(), "/"), "/search") + "/search"}, nil
 }
 

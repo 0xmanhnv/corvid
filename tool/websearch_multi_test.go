@@ -139,7 +139,7 @@ func TestSpecialistSourcesParse(t *testing.T) {
 	if err != nil || len(gh) != 1 || gh[0].Description != "line one line two" || auth != "Bearer tok" || q != "boom" {
 		t.Errorf("github: %+v %v auth=%q q=%q", gh, err, auth, q)
 	}
-	p, err := newSearXNG(srv.URL+"/sx/", srv.Client())
+	p, err := newSearXNG(WebSearchConfig{SearXNGURL: srv.URL + "/sx/", Proxy: "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
