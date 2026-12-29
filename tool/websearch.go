@@ -91,7 +91,7 @@ func NewWebSearch(cfg WebSearchConfig) (CoreTool, error) {
 			"type": "object",
 			"properties": map[string]any{
 				"query": map[string]any{"type": "string", "description": "The search query."},
-				"limit": map[string]any{"type": "integer", "description": "Maximum number of results to return (1-20). Default 5, or 8 when several sources are searched.", "minimum": 1, "maximum": 20},
+				"limit": map[string]any{"type": "integer", "description": "Maximum number of results to return (1-20). Default 5.", "minimum": 1, "maximum": 20},
 			},
 			"required": []any{"query"},
 		},
