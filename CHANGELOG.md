@@ -23,6 +23,11 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ### Added
 
+- **`web_search` can ask several sources at once.** `WebSearchConfig.Backend: "all"` asks DuckDuckGo,
+  Stack Overflow, Security Stack Exchange and GitHub, plus Brave, Tavily and your own SearXNG when
+  configured, and merges the answers: one entry per page, with the sources that returned it. A source
+  that fails or rate-limits is named in `sources_unavailable` and the rest still answer. New backend
+  `searxng` (`SearXNGURL`).
 - **Tool search ranks its matches.** A keyword search no longer needs every word to match:
   matches are ordered by how rare the matching words are and where they stand, the best five
   come with their schema and up to ten more by name. A tool that is already in the tool list
