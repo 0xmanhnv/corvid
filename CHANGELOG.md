@@ -6,6 +6,14 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 
 ## Unreleased
 
+### Added
+
+- **`web_search` can ask several sources at once.** `WebSearchConfig.Backend: "all"` asks DuckDuckGo,
+  Stack Overflow, Security Stack Exchange and GitHub, plus Brave, Tavily and your own SearXNG when
+  configured, and merges the answers: one entry per page, with the sources that returned it. A source
+  that fails or rate-limits is named in `sources_unavailable` and the rest still answer. New backend
+  `searxng` (`SearXNGURL`).
+
 ### Security
 
 - **web_search keys stay on their own host.** The search backends carry an API key in a

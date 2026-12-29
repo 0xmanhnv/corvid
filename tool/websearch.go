@@ -21,6 +21,8 @@ type SearchResult struct {
 	URL         string `json:"url"`
 	Description string `json:"description"`
 	Position    int    `json:"position"`
+	// Sources names the sources that returned this page (backend "all").
+	Sources []string `json:"sources,omitempty"`
 }
 
 // searchProvider is a pluggable web-search backend. Search-only by design —
@@ -36,7 +38,11 @@ type WebSearchConfig struct {
 	// Backend chooses the provider: "ddgs" (DuckDuckGo scrape, no key),
 	// "brave-free" (Brave Search API, needs BraveAPIKey), "tavily" (Tavily
 	// Search API, needs TavilyAPIKey), or "deepseek" (DeepSeek's server-side
-	// web search, needs DeepSeek*). Empty defaults to "ddgs".
+	// web search, needs DeepSeek*), "searxng" (your own SearXNG, needs
+	// SearXNGURL), or "all": every source usable without a key (DuckDuckGo, Stack
+	// Overflow, Security Stack Exchange, GitHub) plus Brave, Tavily and SearXNG
+	// when they are configured, asked at once and merged. "all" never uses
+	// DeepSeek, which costs a model call. Empty defaults to "ddgs".
 	Backend string
 	// BraveAPIKey authenticates the "brave-free" backend. Required (and only
 	// used) when Backend == "brave-free".
@@ -54,6 +60,10 @@ type WebSearchConfig struct {
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
+	// SearXNGURL is the address of a SearXNG instance with JSON output allowed.
+	SearXNGURL string
+	// GitHubToken is optional: it raises GitHub's limit in "all".
+	GitHubToken string
 	// Proxy, when set, routes search requests through this http(s) proxy URL —
 	// useful when the search endpoint is only reachable via a proxy. Empty = direct.
 	Proxy string
@@ -75,12 +85,12 @@ func NewWebSearch(cfg WebSearchConfig) (CoreTool, error) {
 	}
 	return Build(Spec{
 		Name:        WebSearchName,
-		Description: "Search the web and return a ranked list of results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read the full content of a specific URL. This makes an external network request.",
+		Description: "Search the web and return a ranked list of results (title, URL, description) — metadata only. Use WebFetch to read the full content of a specific URL. This makes an external network request.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query": map[string]any{"type": "string", "description": "The search query."},
-				"limit": map[string]any{"type": "integer", "description": "Maximum number of results to return (1-20). Default 5.", "minimum": 1, "maximum": 20},
+				"limit": map[string]any{"type": "integer", "description": "Maximum number of results to return (1-20). Default 5, or 8 when several sources are searched.", "minimum": 1, "maximum": 20},
 			},
 			"required": []any{"query"},
 		},
@@ -139,8 +149,12 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 			return nil, fmt.Errorf("web_search: backend %q requires a model name", backend)
 		}
 		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
+	case "searxng":
+		return newSearXNG(cfg.SearXNGURL, client)
+	case "all":
+		return newMultiProvider(cfg, client)
 	default:
-		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", or \"deepseek\")", backend)
+		return nil, fmt.Errorf("web_search: unknown backend %q (want \"all\", \"ddgs\", \"brave-free\", \"tavily\", \"searxng\" or \"deepseek\")", backend)
 	}
 }
 
@@ -173,8 +187,12 @@ func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage,
 			return Errorf("Error: query must not be empty"), nil
 		}
 		limit := in.Limit
+		multi, _ := prov.(*multiProvider)
 		if limit <= 0 {
 			limit = 5
+			if multi != nil {
+				limit = multiLimit
+			}
 		}
 		if limit > 20 {
 			limit = 20
@@ -188,15 +206,29 @@ func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage,
 		}
 		cctx, cancel := context.WithTimeout(ctx, wall)
 		defer cancel()
-		results, err := prov.Search(cctx, query, limit)
+		var results []SearchResult
+		var failed map[string]string
+		var err error
+		if multi != nil {
+			results, failed = multi.searchAll(cctx, query, limit)
+			if len(results) == 0 && len(failed) == len(multi.sources) {
+				err = fmt.Errorf("no source answered: %s", failureText(failed))
+			}
+		} else {
+			results, err = prov.Search(cctx, query, limit)
+		}
 		if err != nil {
 			return Errorf(fmt.Sprintf("Error searching web via %s: %s", prov.Name(), err.Error())), nil
 		}
-		out, _ := json.MarshalIndent(map[string]any{
+		answer := map[string]any{
 			"backend": prov.Name(),
 			"query":   query,
 			"results": results,
-		}, "", "  ")
+		}
+		if len(failed) > 0 {
+			answer["sources_unavailable"] = failed
+		}
+		out, _ := json.MarshalIndent(answer, "", "  ")
 		return Text(truncate(string(out), 50000)), nil
 	}
 }
@@ -232,7 +264,7 @@ func (p *ddgsProvider) Search(ctx context.Context, query string, limit int) ([]S
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, fmt.Errorf("DuckDuckGo is rate-limiting (HTTP %d); try again later or switch backend", resp.StatusCode)
+		return nil, &rateLimitError{msg: fmt.Sprintf("DuckDuckGo is rate-limiting (HTTP %d); try again later or switch backend", resp.StatusCode)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("DuckDuckGo returned HTTP %d", resp.StatusCode)
@@ -342,7 +374,11 @@ func (p *braveProvider) Search(ctx context.Context, query string, limit int) ([]
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Brave Search returned HTTP %d", resp.StatusCode)
+		err := fmt.Errorf("Brave Search returned HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, &rateLimitError{msg: err.Error(), retryAfter: time.Minute}
+		}
+		return nil, err
 	}
 	var payload struct {
 		Web struct {
@@ -408,7 +444,11 @@ func (p *tavilyProvider) Search(ctx context.Context, query string, limit int) ([
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Tavily Search returned HTTP %d", resp.StatusCode)
+		err := fmt.Errorf("Tavily Search returned HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, &rateLimitError{msg: err.Error()}
+		}
+		return nil, err
 	}
 	var payload struct {
 		Results []struct {
