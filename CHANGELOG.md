@@ -21,6 +21,16 @@ entries under **Unreleased** are on `dev` and not yet in a tagged release.
 - **`examples/security-audit` can use its subagent.** It ran in plan mode, which denied the
   `Agent` tool.
 
+### Added
+
+- **Tool search ranks its matches.** A keyword search no longer needs every word to match:
+  matches are ordered by how rare the matching words are and where they stand, the best five
+  come with their schema and up to ten more by name. A tool that is already in the tool list
+  is said to be. `agentcore.Options.ToolSources` (`tool.NewSearchExtraToolsFor`) lets the host
+  report sources of tools that are down or switched off: a search that touches one retries it
+  when it can be and says why it is unavailable, so a failed connection is not taken for a
+  missing tool.
+
 ## v0.6.0 (2026-12-28)
 
 ### Security
