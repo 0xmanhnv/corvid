@@ -116,7 +116,7 @@ func NewSearchExtraToolsFor(reg *Registry, deferred []string, sources func() []T
 	return Build(Spec{
 		Name: SearchExtraToolsName,
 		Description: "Discover deferred tools (not in your tool list) and get their schemas, then invoke via " +
-			ExecuteExtraToolName + ". Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or keywords: what the tool should do, best matches first.",
+			ExecuteExtraToolName + ". Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or keywords saying what the tool should do.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
